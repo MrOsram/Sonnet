@@ -1,0 +1,147 @@
+// Procedural WebAudio engine: zero external audio files (100% offline-safe).
+// Warm desert wind + optional modal medieval desert oud/pad ambience + tactile combat/build/economy SFX.
+export class Sfx {
+  ctx: AudioContext | null = null;
+  master!: GainNode;
+  wind: GainNode | null = null;
+  pad: GainNode | null = null;
+  vol = 0.6;
+  music = true;
+  last = new Map<string, number>();
+  private melodyTimer: number | null = null;
+
+  init() {
+    if (this.ctx) { void this.ctx.resume(); return; }
+    try {
+      const C = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.ctx = new C();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = this.vol;
+      this.master.connect(this.ctx.destination);
+
+      // Gentle desert breeze
+      const len = this.ctx.sampleRate * 3;
+      const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      let b = 0;
+      for (let i = 0; i < len; i++) {
+        b = (b + (Math.random() * 2 - 1) * 0.04) * 0.986;
+        d[i] = b * 2.8;
+      }
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf; src.loop = true;
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'bandpass'; f.frequency.value = 390; f.Q.value = 0.65;
+      this.wind = this.ctx.createGain();
+      this.wind.gain.value = this.music ? 0.16 : 0;
+      src.connect(f); f.connect(this.wind); this.wind.connect(this.master);
+      src.start();
+
+      const lfo = this.ctx.createOscillator(), lg = this.ctx.createGain();
+      lfo.frequency.value = 0.07; lg.gain.value = 160;
+      lfo.connect(lg); lg.connect(f.frequency); lfo.start();
+
+      // Subtle Phrygian dominant (Hijaz desert) plucked drone ambience
+      this.pad = this.ctx.createGain();
+      this.pad.gain.value = this.music ? 0.05 : 0;
+      const pf = this.ctx.createBiquadFilter();
+      pf.type = 'lowpass'; pf.frequency.value = 680;
+      this.pad.connect(pf); pf.connect(this.master);
+      const drone = this.ctx.createOscillator();
+      drone.type = 'triangle'; drone.frequency.value = 110; // A2
+      const dg = this.ctx.createGain(); dg.gain.value = 0.35;
+      drone.connect(dg); dg.connect(this.pad); drone.start();
+
+      // Occasional soft oud-like desert notes (Hijaz scale on A: A Bb C# D E F G)
+      const scale = [220, 233.08, 277.18, 293.66, 329.63, 349.23, 392, 440];
+      const pluck = () => {
+        if (!this.ctx || !this.music || this.vol <= 0 || this.ctx.state !== 'running') return;
+        const now = this.ctx.currentTime;
+        const note = scale[Math.floor(Math.random() * scale.length)];
+        const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+        o.type = 'triangle';
+        o.frequency.setValueAtTime(note, now);
+        o.frequency.exponentialRampToValueAtTime(note * 0.996, now + 1.8);
+        g.gain.setValueAtTime(0.0001, now);
+        g.gain.linearRampToValueAtTime(0.32, now + 0.025);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + 2.2);
+        o.connect(g); g.connect(this.pad!);
+        o.start(now); o.stop(now + 2.3);
+      };
+      this.melodyTimer = window.setInterval(() => {
+        if (Math.random() < 0.65) pluck();
+      }, 2600);
+    } catch {
+      this.ctx = null;
+    }
+  }
+
+  dispose() {
+    if (this.melodyTimer !== null) { clearInterval(this.melodyTimer); this.melodyTimer = null; }
+  }
+
+  setVolume(v: number) { this.vol = v; if (this.master) this.master.gain.value = v; }
+  setMusic(on: boolean) {
+    this.music = on;
+    if (this.wind) this.wind.gain.value = on ? 0.16 : 0;
+    if (this.pad) this.pad.gain.value = on ? 0.05 : 0;
+  }
+
+  private tone(freq: number, dur: number, type: OscillatorType, gain: number, slide = 0, delay = 0) {
+    const c = this.ctx!, t0 = c.currentTime + delay;
+    const o = c.createOscillator(), g = c.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq, t0);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(20, freq + slide), t0 + dur);
+    g.gain.setValueAtTime(gain, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(this.master);
+    o.start(t0); o.stop(t0 + dur);
+  }
+
+  private noise(dur: number, gain: number, freq: number, q = 1) {
+    const c = this.ctx!, n = Math.max(1, Math.floor(c.sampleRate * dur));
+    const buf = c.createBuffer(1, n, c.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    const s = c.createBufferSource(), f = c.createBiquadFilter(), g = c.createGain();
+    s.buffer = buf; f.type = 'bandpass'; f.frequency.value = freq; f.Q.value = q; g.gain.value = gain;
+    s.connect(f); f.connect(g); g.connect(this.master); s.start();
+  }
+
+  play(name: string, near = 1) {
+    if (!this.ctx || this.vol <= 0) return;
+    const now = this.ctx.currentTime, lastT = this.last.get(name) || 0;
+    const gap = name === 'hit' ? 0.07 : name === 'shot' ? 0.09 : name === 'fire' ? 0.14 : 0.03;
+    if (now - lastT < gap) return;
+    this.last.set(name, now);
+    const g = 0.2 * near;
+    switch (name) {
+      case 'click': this.tone(680, 0.05, 'triangle', 0.11, -120); break;
+      case 'order': this.tone(520, 0.07, 'triangle', 0.1, 140); break;
+      case 'place': this.noise(0.18, 0.34, 170); this.tone(125, 0.15, 'sine', 0.24, -60); break;
+      case 'build': this.tone(587, 0.1, 'triangle', 0.09); this.tone(880, 0.16, 'triangle', 0.08, 0, 0.06); break;
+      case 'coin': this.tone(1318, 0.07, 'sine', 0.11); this.tone(1760, 0.14, 'sine', 0.09, 0, 0.05); break;
+      case 'hit': this.noise(0.08, g * 1.5, 2200, 2); this.tone(240 + Math.random() * 80, 0.06, 'square', g * 0.25, -110); break;
+      case 'shot': this.noise(0.11, g * 0.65, 3400); this.tone(360, 0.05, 'triangle', g * 0.15, -180); break;
+      case 'fire': this.noise(0.42, g * 1.5, 650, 0.7); this.tone(150, 0.22, 'sawtooth', g * 0.28, -70); break;
+      case 'trap': this.noise(0.12, g * 1.6, 1500); this.tone(420, 0.09, 'sawtooth', g * 0.3, -260); break;
+      case 'stone': this.tone(95, 0.24, 'sawtooth', g * 0.9, -48); break;
+      case 'boom': this.noise(0.55, g * 2.1, 130, 0.8); this.tone(64, 0.48, 'sine', g * 1.4, -32); break;
+      case 'die': this.tone(250, 0.19, 'sawtooth', g * 0.35, -160); break;
+      case 'destroy': this.noise(0.95, 0.48, 105, 0.7); this.tone(52, 0.75, 'sine', 0.36, -24); break;
+      case 'horn':
+        this.tone(185, 0.95, 'sawtooth', 0.18);
+        this.tone(277, 0.95, 'sawtooth', 0.11, 0, 0.05);
+        this.tone(370, 0.8, 'triangle', 0.07, 0, 0.15);
+        break;
+      case 'warn': this.tone(290, 0.14, 'square', 0.09, -40); break;
+      case 'good': this.tone(523, 0.12, 'triangle', 0.1); this.tone(659, 0.12, 'triangle', 0.09, 0, 0.07); this.tone(784, 0.22, 'triangle', 0.1, 0, 0.14); break;
+      case 'victory':
+        [392, 494, 587, 784].forEach((f, i) => this.tone(f, 0.55, 'triangle', 0.14, 0, i * 0.13));
+        break;
+      case 'defeat':
+        [293, 261, 233, 196].forEach((f, i) => this.tone(f, 0.6, 'sawtooth', 0.11, -8, i * 0.18));
+        break;
+    }
+  }
+}
+export const sfx = new Sfx();

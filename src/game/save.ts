@@ -1,0 +1,145 @@
+import { SAVE_VERSION } from './data';
+import { Sim } from './sim';
+
+// IndexedDB save slots + LocalStorage settings. Every payload carries version + checksum.
+const DB = 'lalamoz-crusader', STORE = 'saves';
+
+export type TodMode = 'auto' | 'day' | 'golden' | 'night';
+export interface SlotInfo { id: string; name: string; savedAt: number; played: number; pop: number; seed: number; size: number }
+export interface Settings {
+  quality: 'low' | 'medium' | 'high';
+  volume: number;
+  music: boolean;
+  autosave: boolean;
+  edgeScroll: boolean;
+  todMode: TodMode;
+  showTips: boolean;
+  showFloats: boolean;
+}
+export const DEFAULT_SETTINGS: Settings = {
+  quality: typeof navigator !== 'undefined' && /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) ? 'medium' : 'high',
+  volume: 0.6,
+  music: true,
+  autosave: true,
+  edgeScroll: false,
+  todMode: 'day',
+  showTips: true,
+  showFloats: true,
+};
+
+function open(): Promise<IDBDatabase> {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open(DB, 1);
+    r.onupgradeneeded = () => { r.result.createObjectStore(STORE); };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function tx<T>(mode: IDBTransactionMode, f: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  const db = await open();
+  return new Promise((res, rej) => {
+    const t = db.transaction(STORE, mode), q = f(t.objectStore(STORE));
+    q.onsuccess = () => res(q.result);
+    q.onerror = () => rej(q.error);
+  });
+}
+function checksum(s: string) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i += 7) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(16) + ':' + s.length;
+}
+
+/** Upgrade older save versions (v1/v2/v3 -> v4) safely. */
+export function migrate(o: any): any {
+  if (!o || typeof o !== 'object') throw new Error('فایل ذخیره نامعتبر است');
+  if (o.v > SAVE_VERSION) throw new Error('این ذخیره مربوط به نسخه جدیدتر بازی است');
+  if (o.v < 2) {
+    for (const t of o.teams) { t.penalty = t.penalty ?? 0; t.penaltyT = t.penaltyT ?? 0; }
+    o.v = 2;
+  }
+  if (o.v < 3) {
+    for (const b of o.buildings) { b.queue = b.queue ?? []; b.shut = b.shut ?? false; b.burn = b.burn ?? 0; b.ladderUntil = b.ladderUntil ?? 0; }
+    for (const u of o.units) { u.ladderCd = u.ladderCd ?? 0; u.armorBonus = u.armorBonus ?? 0; u.kills = u.kills ?? 0; }
+    o.v = 3;
+  }
+  if (o.v < 4) {
+    for (const t of o.teams) {
+      t.res.hops = t.res.hops ?? 0;
+      t.res.ale = t.res.ale ?? 0;
+    }
+    for (const u of o.units) {
+      u.stance = u.stance ?? 'aggressive';
+      u.atkT = 0;
+    }
+    for (const b of o.buildings) {
+      b.pitchFire = b.pitchFire ?? 0;
+    }
+    o.v = 4;
+  }
+  return o;
+}
+
+export function pack(sim: Sim): string {
+  const data = JSON.stringify(sim.toJSON());
+  return JSON.stringify({ app: 'lalamoz-crusader', v: SAVE_VERSION, sum: checksum(data), data });
+}
+
+export function unpack(text: string): Sim {
+  let env: any;
+  try { env = JSON.parse(text); } catch { throw new Error('فایل ذخیره خراب است'); }
+  if (env.app !== 'lalamoz-crusader' || typeof env.data !== 'string') throw new Error('فرمت ذخیره ناشناخته است');
+  if (checksum(env.data) !== env.sum) throw new Error('جمع کنترلی ذخیره نادرست است (فایل آسیب دیده)');
+  return Sim.fromJSON(migrate(JSON.parse(env.data)));
+}
+
+export async function saveSlot(id: string, sim: Sim, name?: string) {
+  const text = pack(sim);
+  const info: SlotInfo = {
+    id,
+    name: name || (id === 'auto' ? 'ذخیره خودکار' : `اسلات ${id}`),
+    savedAt: Date.now(),
+    played: sim.playedSeconds,
+    pop: sim.st[0]?.peasants ?? 0,
+    seed: sim.map.seed,
+    size: sim.N,
+  };
+  await tx('readwrite', (s) => s.put({ info, text }, id + '.tmp'));
+  await tx('readwrite', (s) => s.put({ info, text }, id));
+  await tx('readwrite', (s) => s.delete(id + '.tmp'));
+}
+
+export async function loadSlot(id: string): Promise<Sim> {
+  const r = await tx<any>('readonly', (s) => s.get(id));
+  if (!r) throw new Error('اسلات خالی است');
+  try { return unpack(r.text); } catch (e) {
+    const t = await tx<any>('readonly', (s) => s.get(id + '.tmp'));
+    if (t) return unpack(t.text);
+    throw e;
+  }
+}
+
+export async function listSlots(): Promise<SlotInfo[]> {
+  const out: SlotInfo[] = [];
+  for (const id of ['auto', '1', '2', '3', '4']) {
+    try { const r = await tx<any>('readonly', (s) => s.get(id)); if (r) out.push(r.info); } catch { /* ignore */ }
+  }
+  return out;
+}
+
+export async function deleteSlot(id: string) { await tx('readwrite', (s) => s.delete(id)); }
+
+export function downloadSave(sim: Sim) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([pack(sim)], { type: 'application/json' }));
+  a.download = `lalamoz-crusader-${sim.map.seed}-${Math.round(sim.time)}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+export function loadSettings(): Settings {
+  try { return { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem('lc-settings') || '{}') }; }
+  catch { return { ...DEFAULT_SETTINGS }; }
+}
+export function storeSettings(s: Settings) {
+  try { localStorage.setItem('lc-settings', JSON.stringify(s)); } catch { /* ignore */ }
+}
