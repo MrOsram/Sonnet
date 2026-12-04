@@ -1,5 +1,5 @@
 // LaLaMoz Crusader service worker v2: offline-ready static shell + cache-first 3D assets.
-const CACHE = 'lalamoz-crusader-v4';
+const CACHE = 'lalamoz-crusader-v5';
 const CORE = ['./', './index.html', './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
