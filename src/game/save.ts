@@ -1,8 +1,10 @@
 import { SAVE_VERSION } from './data';
 import { Sim } from './sim';
+import { DEFAULT_COARENA_KEY, DEFAULT_COARENA_MODEL, DEFAULT_COARENA_URL } from './brain';
+import type { BrainSerialized } from './brain';
 
 // IndexedDB save slots + LocalStorage settings. Every payload carries version + checksum.
-const DB = 'lalamoz-crusader', STORE = 'saves';
+const DB = 'lalamoz-crusader', STORE = 'saves', BRAIN_KEY = 'lc-king-brain-v5';
 
 export type TodMode = 'auto' | 'day' | 'golden' | 'night';
 export interface SlotInfo { id: string; name: string; savedAt: number; played: number; pop: number; seed: number; size: number }
@@ -15,16 +17,28 @@ export interface Settings {
   todMode: TodMode;
   showTips: boolean;
   showFloats: boolean;
+  showBubbles: boolean;
+  autoOrbit: boolean;
+  aiEnabled: boolean;
+  aiModel: string;
+  aiKey: string;
+  aiEndpoint: string;
 }
 export const DEFAULT_SETTINGS: Settings = {
   quality: typeof navigator !== 'undefined' && /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) ? 'medium' : 'high',
-  volume: 0.6,
+  volume: 0.45,
   music: true,
   autosave: true,
   edgeScroll: false,
-  todMode: 'day',
-  showTips: true,
+  todMode: 'auto',
+  showTips: false,
   showFloats: true,
+  showBubbles: true,
+  autoOrbit: true,
+  aiEnabled: true,
+  aiModel: DEFAULT_COARENA_MODEL,
+  aiKey: DEFAULT_COARENA_KEY,
+  aiEndpoint: DEFAULT_COARENA_URL,
 };
 
 function open(): Promise<IDBDatabase> {
@@ -137,9 +151,27 @@ export function downloadSave(sim: Sim) {
 }
 
 export function loadSettings(): Settings {
-  try { return { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem('lc-settings') || '{}') }; }
-  catch { return { ...DEFAULT_SETTINGS }; }
+  try {
+    const raw = JSON.parse(localStorage.getItem('lc-settings-v5') || '{}');
+    return { ...DEFAULT_SETTINGS, ...raw };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
 }
 export function storeSettings(s: Settings) {
-  try { localStorage.setItem('lc-settings', JSON.stringify(s)); } catch { /* ignore */ }
+  try { localStorage.setItem('lc-settings-v5', JSON.stringify(s)); } catch { /* ignore */ }
+}
+
+export function loadBrainState(seed: number): BrainSerialized | null {
+  try {
+    const raw = JSON.parse(localStorage.getItem(BRAIN_KEY) || 'null');
+    if (raw && raw.seed === seed && raw.data) return raw.data as BrainSerialized;
+  } catch { /* ignore */ }
+  return null;
+}
+export function saveBrainState(seed: number, data: BrainSerialized) {
+  try { localStorage.setItem(BRAIN_KEY, JSON.stringify({ seed, data })); } catch { /* ignore */ }
+}
+export function clearBrainState() {
+  try { localStorage.removeItem(BRAIN_KEY); } catch { /* ignore */ }
 }

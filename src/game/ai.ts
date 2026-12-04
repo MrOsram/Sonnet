@@ -1,4 +1,4 @@
-import { BUILDINGS, PERSONALITIES, UNITS } from './data';
+import { BUILDINGS, PERSONALITIES, RATIONS, RES_INFO, TAX_LEVELS, UNITS } from './data';
 import type { Res } from './data';
 import { Sim } from './sim';
 import type { Building, Team, Unit } from './sim';
@@ -396,3 +396,786 @@ export function diplomacyTick(sim: Sim) {
   }
 }
 export type { Building, Res };
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  AUTONOMOUS SINGLE-KINGDOM GOVERNOR (Center-Keep Living World + AI Decrees)
+// ═══════════════════════════════════════════════════════════════════════════
+
+export type KingdomFocus = 'balanced' | 'economy' | 'military' | 'defense' | 'civic';
+
+export type KingdomAction =
+  | { type: 'build'; building: string; count?: number }
+  | { type: 'recruit'; unit: string; count?: number }
+  | { type: 'tax'; level: number }
+  | { type: 'ration'; level: number }
+  | { type: 'trade'; action: 'buy' | 'sell'; res: Res; qty: number }
+  | { type: 'fortify'; segments?: number }
+  | { type: 'festival' }
+  | { type: 'expand' }
+  | { type: 'focus'; focus: KingdomFocus }
+  | { type: 'parade' };
+
+export interface ExecutedAction {
+  ok: boolean;
+  queued?: boolean;
+  label: string;
+  detail?: string;
+  icon: string;
+  buildingId?: string;
+  focusX?: number;
+  focusZ?: number;
+}
+
+interface SoloState extends AiState {
+  soloInit?: boolean;
+  focus: KingdomFocus;
+  decreeQueue: { kind: 'build' | 'recruit'; id: string; addedAt: number }[];
+  patrolT: number;
+  kingT: number;
+  wallQuota: number;
+  lastNewX?: number;
+  lastNewZ?: number;
+  recentEvents: string[];
+  era: number;
+}
+
+const FOCUS_LABELS: Record<KingdomFocus, string> = {
+  balanced: 'توسعه متوازن',
+  economy: 'رونق اقتصادی و بازرگانی',
+  military: 'تقویت ارتش و سپاه',
+  defense: 'حصارکشی و دفاع قلعه',
+  civic: 'شکوه شهری و رفاه مردم',
+};
+
+const ERA_NAMES = [
+  'اردوگاه واحه',
+  'آبادی پررونق',
+  'دژ سنگین‌بارو',
+  'شهرک باشکوه',
+  'کلان‌شهر سلطنتی',
+];
+
+function ensureSoloState(t: Team): SoloState {
+  const s = t.ai as SoloState;
+  if (!s.soloInit) {
+    Object.assign(s, {
+      soloInit: true,
+      t: 0.7,
+      mode: 'build',
+      target: -1,
+      launched: 0,
+      launchT: 0,
+      walls: null,
+      D: 12,
+      lastBuild: 0,
+      expandT: 0,
+      allyHelpT: 0,
+      focus: 'balanced' as KingdomFocus,
+      decreeQueue: [],
+      patrolT: 3,
+      kingT: 2,
+      wallQuota: 0,
+      recentEvents: [],
+      era: 0,
+    });
+  }
+  return s;
+}
+
+/** Plan a grand 4-gate symmetrical stone fortress ring centered on the Keep. */
+function planCenterFortress(sim: Sim, team: number, D: number) {
+  const k = sim.keepOf(team);
+  if (!k) return [];
+  const c = sim.center(k);
+  const cx = Math.round(c.x), cz = Math.round(c.z);
+  const out: { type: string; x: number; z: number; turn: number; done: boolean }[] = [];
+
+  // 4 imperial gatehouses aligned to the N, S, E, W desert roads
+  out.push({ type: 'gate', x: cx - 1, z: cz + D - 1, turn: 0, done: false }); // South
+  out.push({ type: 'gate', x: cx - 1, z: cz - D - 1, turn: 0, done: false }); // North
+  out.push({ type: 'gate', x: cx + D - 1, z: cz - 1, turn: 1, done: false }); // East
+  out.push({ type: 'gate', x: cx - D - 1, z: cz - 1, turn: 1, done: false }); // West
+
+  // 4 grand corner roundtowers
+  const corners = [
+    [cx - D - 1, cz - D - 1],
+    [cx + D - 1, cz - D - 1],
+    [cx - D - 1, cz + D - 1],
+    [cx + D - 1, cz + D - 1],
+  ];
+  for (const [x, z] of corners) out.push({ type: 'roundtower', x, z, turn: 0, done: false });
+
+  // 4 mid-flank lookout/square towers + 2 stone stairs so archers climb walls
+  out.push({ type: 'tower', x: cx - 6, z: cz + D - 1, turn: 0, done: false });
+  out.push({ type: 'tower', x: cx + 5, z: cz + D - 1, turn: 0, done: false });
+  out.push({ type: 'tower', x: cx - 6, z: cz - D - 1, turn: 0, done: false });
+  out.push({ type: 'tower', x: cx + 5, z: cz - D - 1, turn: 0, done: false });
+  out.push({ type: 'stairs', x: cx + 3, z: cz + D - 2, turn: 0, done: false });
+  out.push({ type: 'stairs', x: cx - 4, z: cz - D + 1, turn: 0, done: false });
+
+  // Perimeter stone walls (leaving openings for the 4 gatehouses & 3x3 corner roundtowers)
+  for (let i = -D + 2; i <= D - 2; i++) {
+    if (Math.abs(i) <= 1) continue;
+    out.push({ type: 'wall', x: cx + i, z: cz - D, turn: 0, done: false });
+    out.push({ type: 'wall', x: cx + i, z: cz + D, turn: 0, done: false });
+  }
+  for (let i = -D + 2; i <= D - 2; i++) {
+    if (Math.abs(i) <= 1) continue;
+    out.push({ type: 'wall', x: cx - D, z: cz + i, turn: 0, done: false });
+    out.push({ type: 'wall', x: cx + D, z: cz + i, turn: 0, done: false });
+  }
+  return out;
+}
+
+function tryBuildSolo(sim: Sim, type: string, a: SoloState): Building | null {
+  const def = BUILDINGS[type];
+  if (!def) return null;
+  const preferInner = !def.recipe?.site && def.cat !== 'castle' && def.id !== 'farm' && def.id !== 'orchard' && def.id !== 'hopsfarm';
+  const spot =
+    (preferInner && findSpot(sim, 0, type, a, true)) ||
+    findSpot(sim, 0, type, a, false) ||
+    (preferInner ? null : findSpot(sim, 0, type, a, true));
+  if (!spot) return null;
+  const b = sim.place(0, type, spot.x, spot.z, 0);
+  if (b) {
+    a.lastNewX = b.x + def.fp[0] * 0.5;
+    a.lastNewZ = b.z + def.fp[1] * 0.5;
+    a.recentEvents.push(`ساخت ${def.name}`);
+    if (a.recentEvents.length > 8) a.recentEvents.shift();
+  }
+  return b;
+}
+
+function countDone(sim: Sim, team: number, type: string): number {
+  let n = 0;
+  for (const b of sim.B.values()) if (b.team === team && b.type === type && b.prog >= 1) n++;
+  return n;
+}
+function isTileWalkable(sim: Sim, tx: number, tz: number): boolean {
+  if (!sim.map.inb(tx, tz)) return false;
+  const i = tz * sim.N + tx;
+  return sim.tb[i] === 0 && sim.occ[i] === 0;
+}
+
+function ensureMaterialsViaMarket(sim: Sim, cost: Partial<Record<Res, number>>): void {
+  if (countDone(sim, 0, 'market') === 0) return;
+  const R = sim.teams[0].res;
+  for (const [k, rawNeed] of Object.entries(cost)) {
+    const res = k as Res;
+    if (res === 'gold') continue;
+    const need = (rawNeed as number) || 0;
+    if (R[res] < need && R.gold > 140) {
+      const deficit = Math.ceil((need - R[res]) / 5) * 5;
+      sim.trade(0, res, Math.min(25, Math.max(5, deficit)), true);
+    }
+  }
+}
+
+function tryFortifyBatch(sim: Sim, a: SoloState, maxSegs: number): number {
+  const R = sim.teams[0].res;
+  if (!a.walls) a.walls = planCenterFortress(sim, 0, a.D);
+  if (R.stone < 20 && R.gold > 240 && countDone(sim, 0, 'market') > 0) {
+    sim.trade(0, 'stone', 20, true);
+  }
+  let placed = 0;
+  for (const w of a.walls) {
+    if (placed >= maxSegs) break;
+    if (w.done) continue;
+    const def = BUILDINGS[w.type];
+    if (!def) { w.done = true; continue; }
+    if (R.stone < (def.cost.stone || 0) || R.wood < (def.cost.wood || 0)) continue;
+    const chk = sim.canPlace(0, w.type, w.x, w.z, w.turn);
+    if (chk.ok) {
+      const b = sim.place(0, w.type, w.x, w.z, w.turn);
+      if (b) {
+        w.done = true;
+        placed++;
+        a.lastNewX = b.x + def.fp[0] * 0.5;
+        a.lastNewZ = b.z + def.fp[1] * 0.5;
+      }
+    } else {
+      // Only permanently skip if terrain/building blocks it, not transient low-gold/stock
+      w.done = true;
+    }
+  }
+  return placed;
+}
+
+function tryRecruitOne(sim: Sim, unitId: string): boolean {
+  const def = UNITS[unitId];
+  if (!def || !def.train_at) return false;
+  const trainer = [...sim.B.values()].find((b) => b.team === 0 && b.type === def.train_at && b.prog >= 1);
+  if (!trainer) return false;
+  ensureMaterialsViaMarket(sim, def.cost);
+  return sim.queueUnit(0, trainer.id, unitId);
+}
+
+/** Real autonomous city governor for team 0 when playing in single-kingdom living mode. */
+export function autoKingdomHook(sim: Sim, dt: number) {
+  if (sim.teams.length !== 1) return;
+  const t = sim.teams[0];
+  if (!t || !t.alive) return;
+  const a = ensureSoloState(t);
+
+  // Smooth royal patrol & King stroll timers (more frequent than construction)
+  a.patrolT -= dt;
+  if (a.patrolT <= 0) {
+    a.patrolT = 7.5 + Math.random() * 4.5;
+    tickGarrisonPatrol(sim, a);
+  }
+  a.kingT -= dt;
+  if (a.kingT <= 0) {
+    a.kingT = 9.0 + Math.random() * 5.0;
+    tickKingStroll(sim, a);
+  }
+
+  a.t -= dt;
+  if (a.t > 0) return;
+  a.t = 2.4;
+
+  const k = sim.keepOf(0);
+  if (!k) return;
+  const R = t.res;
+  const st = sim.calcStats(0);
+  const c = (id: string) => count(sim, 0, id);
+  const bTotal = [...sim.B.values()].filter((b) => b.team === 0 && b.type !== 'wall').length;
+
+  // Update visual architectural era (0..4)
+  const newEra =
+    bTotal >= 44 ? 4 :
+    bTotal >= 32 ? 3 :
+    bTotal >= 20 ? 2 :
+    bTotal >= 11 ? 1 : 0;
+  if (newEra > a.era) {
+    a.era = newEra;
+    const msg = `قلمرو خورشید وارد عصر «${ERA_NAMES[newEra]}» شد!`;
+    sim.say(`🏛 ${msg}`, 'good', 0);
+    a.recentEvents.push(msg);
+  }
+
+  // Keep unfinished construction sites bounded so peasants finish quickly & visibly
+  let buildingInProg = 0;
+  for (const b of sim.B.values()) if (b.team === 0 && b.prog < 1 && b.type !== 'wall') buildingInProg++;
+
+  // Gentle emergency market rebalance (never overrides King's tax/ration decrees dramatically)
+  if (countDone(sim, 0, 'market') > 0) {
+    if (st.foodTotal < 16 && R.gold > 110) sim.trade(0, 'bread', 10, true);
+    if (R.wood > 290) sim.trade(0, 'wood', 30, false);
+    if (R.stone > 260) sim.trade(0, 'stone', 25, false);
+    if (R.bread > 130) sim.trade(0, 'bread', 20, false);
+    if (R.apples > 110) sim.trade(0, 'apples', 20, false);
+    if (R.ale > 45) sim.trade(0, 'ale', 10, false);
+    if (R.iron > 65) sim.trade(0, 'iron', 15, false);
+    if (R.wood < 22 && R.gold > 130) sim.trade(0, 'wood', 20, true);
+  }
+
+  // 1) Process approved royal decree queue FIRST (from King AI & Royal Chat!)
+  if (a.decreeQueue.length > 0 && buildingInProg < 4) {
+    // drop stale items older than 260 sim seconds
+    a.decreeQueue = a.decreeQueue.filter((q) => sim.time - q.addedAt < 260);
+    for (let i = 0; i < a.decreeQueue.length; i++) {
+      const item = a.decreeQueue[i];
+      if (item.kind === 'build') {
+        const def = BUILDINGS[item.id];
+        if (!def) { a.decreeQueue.splice(i, 1); break; }
+        ensureMaterialsViaMarket(sim, def.cost);
+        if (tryBuildSolo(sim, item.id, a)) {
+          a.decreeQueue.splice(i, 1);
+          return;
+        }
+      } else if (item.kind === 'recruit') {
+        if (tryRecruitOne(sim, item.id)) {
+          a.decreeQueue.splice(i, 1);
+          return;
+        }
+      }
+    }
+  }
+
+  // 2) Fortify quota when player/King requested stone walls
+  if (a.wallQuota > 0 && R.stone >= 12) {
+    const done = tryFortifyBatch(sim, a, Math.min(4, a.wallQuota));
+    a.wallQuota = Math.max(0, a.wallQuota - Math.max(done, done === 0 && a.walls?.every((w) => w.done) ? a.wallQuota : 0));
+    if (done > 0) return;
+  }
+
+  if (buildingInProg >= 3) return;
+
+  // 3) Organic staged autonomous city-building blueprint (feels alive & architectural!)
+  const wants: [string, number][] = [
+    // Essential village heart
+    ['woodcutter', 3],
+    ['well', 1],
+    ['orchard', 2],
+    ['hunter', 1],
+    ['market', 1],
+    ['quarry', 2],
+    ['hovel', Math.min(12, Math.max(3, Math.ceil((st.peasants + 5) / 8)))],
+    // Bakery chain & artisan town
+    ['farm', a.focus === 'economy' ? 4 : 3],
+    ['mill', 1],
+    ['bakery', a.focus === 'economy' ? 3 : 2],
+    ['dairy', 1],
+    ['chapel', 1],
+    ['garden', a.focus === 'civic' ? 4 : 2],
+    ['barracks', 1],
+    ['ironmine', 2],
+    ['armoury', 1],
+    ['fletcher', a.focus === 'military' ? 2 : 1],
+    ['poleturner', 1],
+    ['stockpile', 4],
+    ['granary', 3],
+    ['well', 2],
+    // Flourishing citadel
+    ['hopsfarm', 1],
+    ['brewery', 1],
+    ['inn', a.focus === 'civic' ? 2 : 1],
+    ['blacksmith', a.focus === 'military' ? 2 : 1],
+    ['armourer', a.focus === 'military' ? 2 : 1],
+    ['maypole', 1],
+    ['shrine', a.focus === 'civic' ? 2 : 1],
+    ['pharmacy', 1],
+    ['pigfarm', 1],
+    ['butcher', 1],
+    ['mercenary', 1],
+    ['stables', a.focus === 'military' ? 2 : 1],
+    // Grand cathedral metropolis
+    ['church', 1],
+    ['statue', a.focus === 'civic' ? 4 : 2],
+    ['woodcutter', 4],
+    ['quarry', 3],
+    ['cathedral', 1],
+    ['garden', 5],
+    ['mill', 2],
+    ['bakery', 3],
+    ['engineers', 1],
+  ];
+
+  // Interleave symmetrical 4-gate stone fortress ring once the oasis village matures!
+  if ((bTotal >= 14 || a.focus === 'defense') && R.stone >= 18 && Math.random() < (a.focus === 'defense' ? 0.65 : 0.35)) {
+    const segs = a.focus === 'defense' ? 6 : 3;
+    if (tryFortifyBatch(sim, a, segs) > 0) return;
+  }
+
+  // Prioritize housing immediately if near capacity
+  if (st.peasants >= st.housing - 2 && c('hovel') < 14 && R.wood >= 12) {
+    if (tryBuildSolo(sim, 'hovel', a)) return;
+  }
+
+  for (const [bId, target] of wants) {
+    if (c(bId) >= target) continue;
+    const def = BUILDINGS[bId];
+    if (!def) continue;
+    if (R.wood >= (def.cost.wood || 0) && R.stone >= (def.cost.stone || 0) && R.gold >= (def.cost.gold || 0) && R.iron >= (def.cost.iron || 0)) {
+      if (tryBuildSolo(sim, bId, a)) return;
+    } else {
+      // Wait for resources if essential early building; otherwise peek next lightweight option
+      if (bTotal < 10) break;
+    }
+  }
+
+  // 4) Gradual symmetrical 4-gate stone fortress ring once town passes 14 buildings!
+  if ((bTotal >= 14 || a.focus === 'defense') && R.stone >= 28) {
+    const segs = a.focus === 'defense' ? 4 : 2;
+    if (tryFortifyBatch(sim, a, segs) > 0) return;
+  }
+
+  // 5) Modest standing royal guard patrol (scales up under military focus)
+  const armyCount = [...sim.U.values()].filter((u) => u.team === 0 && u.type !== 'peasant' && u.type !== 'king' && u.mode !== 'dead').length;
+  const targetArmy = a.focus === 'military' ? 28 : a.focus === 'defense' ? 22 : 14;
+  if (armyCount < targetArmy && R.gold > 180) {
+    const pool = a.focus === 'military'
+      ? ['knight', 'swordsman', 'crossbow', 'archer', 'arabian', 'spearman']
+      : ['archer', 'spearman', 'arabian', 'swordsman', 'cavalry'];
+    for (const uId of pool) {
+      if (tryRecruitOne(sim, uId)) return;
+    }
+  }
+
+  // 6) Gentle automatic territory expansion once wealthy
+  if (t.territory < 44 && bTotal >= 24 && R.gold > 520) {
+    sim.expand(0);
+  }
+}
+
+function tickGarrisonPatrol(sim: Sim, a: SoloState) {
+  const k = sim.keepOf(0);
+  if (!k) return;
+  const kc = sim.center(k);
+  const guards = [...sim.U.values()].filter(
+    (u) => u.team === 0 && u.mode === 'idle' && u.type !== 'peasant' && u.type !== 'king',
+  );
+  if (!guards.length) return;
+  // Move 1-3 idle guards to scenic patrol waypoints around gates, towers, and roads
+  const n = Math.min(3, guards.length);
+  const D = a.D;
+  const waypoints = [
+    { x: kc.x, z: kc.z + D + 2 },
+    { x: kc.x, z: kc.z - D - 2 },
+    { x: kc.x + D + 2, z: kc.z },
+    { x: kc.x - D - 2, z: kc.z },
+    { x: kc.x + D - 2, z: kc.z + D - 2 },
+    { x: kc.x - D + 2, z: kc.z + D - 2 },
+    { x: kc.x + D - 2, z: kc.z - D + 2 },
+    { x: kc.x - D + 2, z: kc.z - D + 2 },
+    { x: kc.x + 4, z: kc.z + 6 },
+    { x: kc.x - 4, z: kc.z + 6 },
+  ];
+  for (let i = 0; i < n; i++) {
+    const u = guards[Math.floor(Math.random() * guards.length)];
+    const wp = waypoints[Math.floor(Math.random() * waypoints.length)];
+    const wx = Math.max(4, Math.min(sim.N - 4, wp.x + (Math.random() - 0.5) * 3));
+    const wz = Math.max(4, Math.min(sim.N - 4, wp.z + (Math.random() - 0.5) * 3));
+    if (isTileWalkable(sim, Math.floor(wx), Math.floor(wz))) {
+      u.order = 'guard'; u.mode = 'move';
+      sim.goTo(u, wx, wz);
+    }
+  }
+}
+
+function tickKingStroll(sim: Sim, a: SoloState) {
+  const king = [...sim.U.values()].find((u) => u.team === 0 && u.type === 'king' && u.mode !== 'dead');
+  if (!king || king.mode === 'move') return;
+  const k = sim.keepOf(0);
+  if (!k) return;
+  const kc = sim.center(k);
+  // Pick a scenic landmark: keep plaza, campfire, market, garden, church, or latest construction!
+  const landmarks: { x: number; z: number }[] = [
+    { x: kc.x + 0.4, z: kc.z + 2.8 },
+    { x: kc.x - 2.2, z: kc.z + 4.2 },
+    { x: kc.x + 2.8, z: kc.z + 4.0 },
+  ];
+  if (a.lastNewX !== undefined && a.lastNewZ !== undefined) {
+    landmarks.push({ x: a.lastNewX + 1.5, z: a.lastNewZ + 1.5 });
+  }
+  for (const b of sim.B.values()) {
+    if (b.team === 0 && ['market', 'garden', 'statue', 'cathedral', 'church', 'chapel', 'inn', 'maypole', 'barracks'].includes(b.type)) {
+      landmarks.push({ x: b.x + 1.5, z: b.z + BUILDINGS[b.type].fp[1] + 0.8 });
+    }
+  }
+  const dest = landmarks[Math.floor(Math.random() * landmarks.length)];
+  const dx = Math.max(4, Math.min(sim.N - 4, dest.x));
+  const dz = Math.max(4, Math.min(sim.N - 4, dest.z));
+  if (Math.hypot(dx - king.x, dz - king.z) > 1.5 && isTileWalkable(sim, Math.floor(dx), Math.floor(dz))) {
+    king.order = 'guard';
+    king.mode = 'move';
+    sim.goTo(king, dx, dz);
+  }
+}
+
+/** Execute a structured royal decree inside the real 3D simulation! */
+export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedAction {
+  const t = sim.teams[0];
+  if (!t || !t.alive) return { ok: false, label: 'قلمرو فعال نیست', icon: '⚠️' };
+  const a = ensureSoloState(t);
+
+  switch (action.type) {
+    case 'build': {
+      const def = BUILDINGS[action.building];
+      if (!def || def.id === 'keep') {
+        return { ok: false, label: `ساختمان ناشناخته: ${action.building}`, icon: '⚠️' };
+      }
+      const n = Math.max(1, Math.min(4, Math.round(action.count ?? 1)));
+      let built = 0;
+      let queued = 0;
+      let fx: number | undefined, fz: number | undefined;
+      for (let i = 0; i < n; i++) {
+        ensureMaterialsViaMarket(sim, def.cost);
+        const b = tryBuildSolo(sim, def.id, a);
+        if (b) {
+          built++;
+          fx = b.x + def.fp[0] * 0.5;
+          fz = b.z + def.fp[1] * 0.5;
+          sim.emit({ type: 'float', x: fx, z: fz, text: `📜 فرمان: ${def.name}`, color: '#fde68a' });
+        } else {
+          a.decreeQueue.unshift({ kind: 'build', id: def.id, addedAt: sim.time });
+          queued++;
+        }
+      }
+      if (built > 0) {
+        const suffix = queued > 0 ? ` (${queued} در صف)` : '';
+        return {
+          ok: true,
+          label: `ساخت ${built > 1 ? `${built}× ` : ''}${def.name}${suffix}`,
+          icon: '🏗',
+          buildingId: def.id,
+          focusX: fx,
+          focusZ: fz,
+        };
+      }
+      return {
+        ok: true,
+        queued: true,
+        label: `${def.name} در صف اولویت سازندگان قرار گرفت`,
+        detail: 'پس از تأمین مصالح فوراً ساخته می‌شود',
+        icon: '📐',
+        buildingId: def.id,
+      };
+    }
+
+    case 'recruit': {
+      const def = UNITS[action.unit];
+      if (!def || !def.train_at) {
+        return { ok: false, label: `واحد ناشناخته: ${action.unit}`, icon: '⚠️' };
+      }
+      const n = Math.max(1, Math.min(8, Math.round(action.count ?? 2)));
+      // Ensure required training building exists or is queued
+      const hasTrainer = count(sim, 0, def.train_at) > 0;
+      if (!hasTrainer) {
+        const tDef = BUILDINGS[def.train_at];
+        if (tDef) {
+          ensureMaterialsViaMarket(sim, tDef.cost);
+          const placed = tryBuildSolo(sim, def.train_at, a);
+          if (!placed) a.decreeQueue.unshift({ kind: 'build', id: def.train_at, addedAt: sim.time });
+        }
+      }
+      let trained = 0;
+      let queued = 0;
+      for (let i = 0; i < n; i++) {
+        if (tryRecruitOne(sim, def.id)) trained++;
+        else {
+          a.decreeQueue.push({ kind: 'recruit', id: def.id, addedAt: sim.time });
+          queued++;
+        }
+      }
+      const trainer = [...sim.B.values()].find((b) => b.team === 0 && b.type === def.train_at);
+      const fx = trainer ? trainer.x + 1.5 : undefined;
+      const fz = trainer ? trainer.z + 1.5 : undefined;
+      if (trained > 0) {
+        if (fx !== undefined && fz !== undefined) {
+          sim.emit({ type: 'float', x: fx, z: fz, text: `⚔️ +${trained} ${def.name}`, color: '#93c5fd' });
+        }
+        return {
+          ok: true,
+          label: `اعزام ${trained} ${def.name}${queued > 0 ? ` (+${queued} در صف)` : ''}`,
+          icon: def.icon,
+          focusX: fx,
+          focusZ: fz,
+        };
+      }
+      return {
+        ok: true,
+        queued: true,
+        label: `صف آموزش ${n} ${def.name} ثبت شد`,
+        detail: hasTrainer ? 'پس از تأمین سلاح/طلا آموزش می‌بینند' : `ابتدا ${BUILDINGS[def.train_at]?.name || 'سربازخانه'} ساخته می‌شود`,
+        icon: def.icon,
+        focusX: fx,
+        focusZ: fz,
+      };
+    }
+
+    case 'tax': {
+      const lvl = Math.max(0, Math.min(TAX_LEVELS.length - 1, Math.round(action.level)));
+      t.tax = lvl;
+      sim.calcStats(0);
+      const tl = TAX_LEVELS[lvl];
+      const k = sim.keepOf(0);
+      if (k) sim.emit({ type: 'float', x: k.x + 1.5, z: k.z + 1.5, text: `⚖️ مالیات: ${tl.name}`, color: '#fcd34d' });
+      sim.say(`فرمان مالیاتی جدید صادر شد: سطح «${tl.name}».`, lvl >= 3 ? 'warn' : 'good', 0);
+      a.recentEvents.push(`تغییر مالیات به ${tl.name}`);
+      return { ok: true, label: `مالیات ← ${tl.name}`, icon: '⚖️' };
+    }
+
+    case 'ration': {
+      const lvl = Math.max(0, Math.min(RATIONS.length - 1, Math.round(action.level)));
+      t.ration = lvl;
+      sim.calcStats(0);
+      const rl = RATIONS[lvl];
+      const k = sim.keepOf(0);
+      if (k) sim.emit({ type: 'float', x: k.x + 1.5, z: k.z + 2.5, text: `🍞 جیره: ${rl.name}`, color: '#86efac' });
+      sim.say(`جیره غذایی مردم به سطح «${rl.name}» تغییر یافت.`, lvl <= 1 ? 'warn' : 'good', 0);
+      a.recentEvents.push(`تغییر جیره به ${rl.name}`);
+      return { ok: true, label: `جیره ← ${rl.name}`, icon: '🍞' };
+    }
+
+    case 'trade': {
+      const ri = RES_INFO[action.res];
+      if (!ri) return { ok: false, label: 'کالای ناشناخته', icon: '⚠️' };
+      if (countDone(sim, 0, 'market') === 0) {
+        tryBuildSolo(sim, 'market', a);
+        return { ok: true, queued: true, label: 'بازار در دست احداث است', icon: '🏪', buildingId: 'market' };
+      }
+      const qty = Math.max(5, Math.min(60, Math.round(action.qty / 5) * 5));
+      const r = sim.trade(0, action.res, qty, action.action === 'buy');
+      return {
+        ok: r.ok,
+        label: r.ok ? `${action.action === 'buy' ? 'خرید' : 'فروش'} ${qty} ${ri.name}` : r.msg,
+        icon: ri.icon,
+      };
+    }
+
+    case 'fortify': {
+      const segs = Math.max(4, Math.min(20, Math.round(action.segments ?? 8)));
+      const now = tryFortifyBatch(sim, a, Math.min(6, segs));
+      const rem = segs - now;
+      if (rem > 0) a.wallQuota += rem;
+      return {
+        ok: true,
+        queued: now === 0,
+        label: now > 0 ? `احداث ${now} بخش حصار و برج${rem > 0 ? ` (+${rem} در صف)` : ''}` : `فرمان حصارکشی (${segs} بخش) صادر شد`,
+        icon: '🏰',
+        buildingId: 'roundtower',
+        focusX: a.lastNewX,
+        focusZ: a.lastNewZ,
+      };
+    }
+
+    case 'festival': {
+      const ok = sim.hostFestival(0);
+      if (ok) {
+        a.recentEvents.push('برگزاری جشن سلطنتی');
+        const k = sim.keepOf(0);
+        return {
+          ok: true,
+          label: 'جشن بزرگ سلطنتی برگزار شد (+۱۰ رضایت)',
+          icon: '🎉',
+          focusX: k ? k.x + 1.5 : undefined,
+          focusZ: k ? k.z + 3.5 : undefined,
+        };
+      }
+      return { ok: false, label: 'طلای کافی برای جشن (۹۰ سکه) در خزانه نیست', icon: '💰' };
+    }
+
+    case 'expand': {
+      const ok = sim.expand(0);
+      return {
+        ok,
+        label: ok ? `مرزهای قلمرو گسترش یافت (شعاع ${t.territory})` : 'طلای کافی برای گسترش مرزها نیست',
+        icon: '🗺',
+      };
+    }
+
+    case 'focus': {
+      a.focus = action.focus;
+      const lbl = FOCUS_LABELS[action.focus] || 'متوازن';
+      sim.say(`راهبرد کلان شهر به «${lbl}» تغییر یافت.`, 'info', 0);
+      return { ok: true, label: `اولویت شهر ← ${lbl}`, icon: '🧭' };
+    }
+
+    case 'parade': {
+      const k = sim.keepOf(0);
+      if (!k) return { ok: false, label: 'ارگ یافت نشد', icon: '⚠️' };
+      const kc = sim.center(k);
+      const soldiers = [...sim.U.values()].filter((u) => u.team === 0 && u.type !== 'peasant' && u.mode !== 'dead');
+      soldiers.forEach((u, idx) => {
+        if (u.type === 'king') {
+          u.mode = 'move'; sim.goTo(u, kc.x + 0.5, kc.z + 3.2);
+          return;
+        }
+        const ang = (idx / Math.max(1, soldiers.length)) * Math.PI * 2;
+        const rx = kc.x + Math.cos(ang) * 5.2;
+        const rz = kc.z + 3.5 + Math.sin(ang) * 3.8;
+        if (isTileWalkable(sim, Math.floor(rx), Math.floor(rz))) {
+          u.order = 'guard'; u.mode = 'move'; sim.goTo(u, rx, rz);
+        }
+      });
+      sim.emit({ type: 'horn', x: kc.x, z: kc.z });
+      sim.emit({ type: 'float', x: kc.x, z: kc.z + 3.5, text: '🎺 رژه سلطنتی سپاه!', color: '#fbbf24' });
+      return { ok: true, label: `رژه ${soldiers.length} نیروی سلطنتی در میدان`, icon: '🎺', focusX: kc.x, focusZ: kc.z + 3.5 };
+    }
+  }
+}
+
+export interface KingdomSnapshot {
+  eraName: string;
+  era: number;
+  timeMin: number;
+  dayPhase: string;
+  gold: number;
+  wood: number;
+  stone: number;
+  iron: number;
+  weapons: number;
+  armor: number;
+  food: number;
+  ale: number;
+  pop: number;
+  cap: number;
+  idlePeasants: number;
+  army: number;
+  armyBreakdown: string;
+  popularity: number;
+  taxLevel: number;
+  taxName: string;
+  rationLevel: number;
+  rationName: string;
+  focus: KingdomFocus;
+  focusLabel: string;
+  buildingsTotal: number;
+  wallsBuilt: number;
+  buildingCounts: Record<string, number>;
+  recentEvents: string[];
+  hasMarket: boolean;
+  hasBarracks: boolean;
+  hasCathedral: boolean;
+  territory: number;
+  queuedCount: number;
+}
+
+export function getKingdomSnapshot(sim: Sim): KingdomSnapshot {
+  const t = sim.teams[0];
+  const st = sim.calcStats(0);
+  const a = ensureSoloState(t);
+  const bCounts: Record<string, number> = {};
+  let wallsBuilt = 0, bTotal = 0;
+  for (const b of sim.B.values()) {
+    if (b.team !== 0) continue;
+    if (b.type === 'wall') wallsBuilt++;
+    else bTotal++;
+    bCounts[b.type] = (bCounts[b.type] || 0) + 1;
+  }
+  const uCounts: Record<string, number> = {};
+  let army = 0, idlePeasants = 0;
+  for (const u of sim.U.values()) {
+    if (u.team !== 0 || u.mode === 'dead') continue;
+    if (u.type === 'peasant') {
+      if (!u.home && u.mode === 'idle') idlePeasants++;
+    } else if (u.type !== 'king') {
+      army++;
+      uCounts[u.type] = (uCounts[u.type] || 0) + 1;
+    }
+  }
+  const armyBreakdown = Object.entries(uCounts)
+    .map(([k, v]) => `${v} ${UNITS[k]?.name || k}`)
+    .join('، ') || 'بدون سرباز';
+
+  const tod = sim.tod % 1;
+  const dayPhase = tod < 0.25 ? 'بامداد' : tod < 0.45 ? 'صبح' : tod < 0.65 ? 'ظهر آفتابی' : tod < 0.8 ? 'غروب طلایی' : 'شب ستاره‌ای';
+
+  return {
+    eraName: ERA_NAMES[a.era] || ERA_NAMES[0],
+    era: a.era,
+    timeMin: Math.round((sim.time / 60) * 10) / 10,
+    dayPhase,
+    gold: Math.round(t.res.gold),
+    wood: Math.round(t.res.wood),
+    stone: Math.round(t.res.stone),
+    iron: Math.round(t.res.iron),
+    weapons: Math.round(t.res.weapons),
+    armor: Math.round(t.res.armor),
+    food: Math.round(st.foodTotal),
+    ale: Math.round(t.res.ale),
+    pop: st.peasants,
+    cap: st.housing,
+    idlePeasants,
+    army,
+    armyBreakdown,
+    popularity: Math.round(t.popularity),
+    taxLevel: t.tax,
+    taxName: TAX_LEVELS[t.tax]?.name || 'عادی',
+    rationLevel: t.ration,
+    rationName: RATIONS[t.ration]?.name || 'عادی',
+    focus: a.focus,
+    focusLabel: FOCUS_LABELS[a.focus],
+    buildingsTotal: bTotal,
+    wallsBuilt,
+    buildingCounts: bCounts,
+    recentEvents: [...a.recentEvents],
+    hasMarket: (bCounts.market || 0) > 0,
+    hasBarracks: (bCounts.barracks || 0) > 0,
+    hasCathedral: (bCounts.cathedral || 0) > 0,
+    territory: t.territory,
+    queuedCount: a.decreeQueue.length,
+  };
+}
+

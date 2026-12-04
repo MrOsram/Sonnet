@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { MODEL_LIST, PILE_MODELS, PITCH_FRAMES, TILE_FILES } from '../data';
+import { TILE_FILES } from '../data';
 
 export const BASE = 'crusader/';
 
@@ -24,36 +25,31 @@ interface MatSpec {
   emissiveStrength?: number;
 }
 
-const ENV = ['oak', 'palm', 'olive_tree', 'dead_tree', 'bush', 'rock', 'pond'];
-const SIEGE = ['ram', 'catapult', 'ballista', 'siege_tower'];
 export const UNIT_BODIES = [
   'peasant', 'spearman', 'archer', 'swordsman', 'pikeman', 'maceman', 'lord',
   'engineer', 'ladderman', 'arabian_swordsman', 'crossbowman', 'slinger',
   'assassin', 'slave', 'fire_thrower', 'tunneler',
 ];
 
-const WALL_SET = new Set([
-  'wall', 'gatehouse', 'gatehouse_shut', 'drawbridge', 'drawbridge_raised',
-  'moat', 'moat_undug', 'stairs', 'killing_pit', 'pitch_ditch', ...PITCH_FRAMES,
-]);
-const TOWER_SET = new Set(['tower', 'round_tower', 'lookout_tower', 'perimeter_turret']);
-const PILE_SET = new Set(PILE_MODELS);
-const ENV_SET = new Set(ENV);
-const SIEGE_SET = new Set(SIEGE);
-
-function cat(name: string): string {
-  if (name === 'keep') return 'castles';
-  if (WALL_SET.has(name)) return 'walls';
-  if (TOWER_SET.has(name)) return 'towers';
-  if (PILE_SET.has(name)) return 'piles';
-  if (ENV_SET.has(name)) return 'environment';
-  if (SIEGE_SET.has(name)) return 'siege';
-  return 'buildings';
-}
-
 const METAL_RE = /iron|steel|metal|blade|sword|chain|brass|gold|bell|scale|anvil|hinge|portcullis|pot|cauldron|oil/i;
 const FOLIAGE_RE = /leaf|leaves|frond|bush|hedge|foliage|canopy|crown|grass|hops|vine|bloom|flower/i;
 const ROOF_WARM_RE = /castle|stone|plaster|thatch|wheat|keep|deck/i;
+
+const _v3 = new THREE.Vector3();
+const _v2 = new THREE.Vector2();
+const _nMat = new THREE.Matrix3();
+
+async function fetchGunzip(url: string): Promise<ArrayBuffer> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+  const raw = await res.arrayBuffer();
+  const u8 = new Uint8Array(raw);
+  // If CDN/proxy already transparently gunzipped it (not gzip magic 1f 8b), return directly
+  if (u8.length >= 2 && !(u8[0] === 0x1f && u8[1] === 0x8b)) return raw;
+  const ds = new DecompressionStream('gzip');
+  const stream = new Blob([raw]).stream().pipeThrough(ds);
+  return new Response(stream).arrayBuffer();
+}
 
 export class AssetLib {
   models = new Map<string, ModelEntry>();
@@ -75,20 +71,36 @@ export class AssetLib {
     lib.anisotropy = anisotropy;
     const tl = new THREE.TextureLoader();
     const gl = new GLTFLoader();
+    await MeshoptDecoder.ready;
+    gl.setMeshoptDecoder(MeshoptDecoder);
+
+    onProgress(0.08, 'دریافت بسته‌های فشرده سه‌بعدی...');
     let specs: Record<string, MatSpec> = {};
+    let modelsPak: ArrayBuffer | null = null;
+    let unitsPak: ArrayBuffer | null = null;
+
     try {
-      const [mInfo, mSpecs] = await Promise.all([
+      const [mInfo, mSpecs, mPak, uPak] = await Promise.all([
         fetch(BASE + 'models/models.json').then((r) => r.json()),
         fetch(BASE + 'models/materials.json').then((r) => r.json()),
+        fetchGunzip(BASE + 'models/models.pak.gz'),
+        fetchGunzip(BASE + 'models/units.pak.gz'),
       ]);
       lib.info = mInfo;
       specs = mSpecs;
+      modelsPak = mPak;
+      unitsPak = uPak;
     } catch {
       lib.usingFallback = true;
     }
 
+    onProgress(0.28, 'بارگذاری بافت‌های PBR و زمین...');
     const coreTexPromises: Promise<void>[] = [];
+    const texCache = new Map<string, THREE.Texture>();
     const loadTex = (path: string, srgb: boolean, span: number, awaitLoad = false) => {
+      const cKey = `${path}|${srgb ? 1 : 0}|${span}`;
+      const hit = texCache.get(cKey);
+      if (hit) return hit;
       let resolveFn: (() => void) | null = null;
       if (awaitLoad) {
         coreTexPromises.push(new Promise<void>((res) => { resolveFn = res; }));
@@ -103,10 +115,11 @@ export class AssetLib {
       t.repeat.set(1 / span, 1 / span);
       t.anisotropy = anisotropy;
       t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      texCache.set(cKey, t);
       return t;
     };
 
-    // Build all 106 Fiefdom baked PBR materials (colour + normal + emissive + smart metalness)
+    // Build all 106 Fiefdom baked PBR materials (sharing deduplicated WebP GPU textures!)
     for (const [key, spec] of Object.entries(specs)) {
       const isMetal = METAL_RE.test(spec.name);
       const isFoliage = FOLIAGE_RE.test(spec.name);
@@ -127,91 +140,89 @@ export class AssetLib {
         const sp = spec.span ?? 4;
         m.map = loadTex(spec.col, true, sp, false);
         m.normalMap = loadTex(spec.nrm, false, sp, false);
-        m.normalScale.set(isFoliage ? 0.65 : ROOF_WARM_RE.test(spec.name) ? 1.15 : 0.95, isFoliage ? 0.65 : ROOF_WARM_RE.test(spec.name) ? 1.15 : 0.95);
-        // Subtle warm desert sun harmonization so foliage & sandstone pop cleanly
+        const ns = isFoliage ? 0.65 : ROOF_WARM_RE.test(spec.name) ? 1.15 : 0.95;
+        m.normalScale.set(ns, ns);
         if (isFoliage) m.color.setRGB(1.04, 1.07, 0.96);
       }
       m.name = spec.name;
       lib.materials.set(key, m);
     }
 
-    // Terrain colour tiles (awaited so first frame is never grey)
+    // Terrain colour + normal + oasis water maps (awaited before first frame)
     lib.terrainTex = TILE_FILES.map((f) => loadTex(`textures/terrain/${f}.webp`, true, 1, true));
-    // Terrain normal maps (4 shared channels -> keeps WebGL2 texture units safely <= 12)
     lib.terrainNrm = {
       sand: loadTex('textures/terrain/sand_nrm.webp', false, 1, true),
       grass: loadTex('textures/terrain/grass_nrm.webp', false, 1, true),
       rock: loadTex('textures/terrain/rock_nrm.webp', false, 1, true),
       cliff: loadTex('textures/terrain/cliff_nrm.webp', false, 1, true),
     };
-    // Oasis water colour + normal maps
     lib.waterCol = loadTex('textures/terrain/water.webp', true, 1, true);
     lib.waterNrm = loadTex('textures/terrain/water_nrm.webp', false, 1, true);
 
-    // Load all 3D GLBs in parallel worker pool
-    const names = Array.from(new Set([...MODEL_LIST, ...ENV, ...SIEGE]));
-    let done = 0;
-    const queue = names.slice();
-    const total = names.length + UNIT_BODIES.length;
-
-    const loadModel = async (name: string, suffix = '') => {
-      const c = cat(name);
-      const g = await gl.loadAsync(`${BASE}models/${c}/${name}${suffix}.glb`);
-      return lib.adopt(g.scene, c === 'siege');
-    };
-
-    const worker = async () => {
-      for (;;) {
-        const n = queue.shift();
-        if (!n) return;
-        try {
-          const e = await loadModel(n);
-          const meta = lib.info[n] || {};
-          const fp: [number, number] = meta.footprint || [1, 1];
-          if (e) {
-            e.fp = fp;
-            if (meta.lod1) {
-              try {
-                const l = await loadModel(n, '.lod1');
-                if (l && l.mats.length === e.mats.length) e.lod1 = l.geo;
-              } catch { /* optional */ }
-            }
-            lib.models.set(n, e);
-          } else lib.failed.push(n);
-        } catch {
-          lib.failed.push(n);
-        }
-        onProgress(++done / total, 'بارگذاری مدل‌های سه‌بعدی و متریال‌ها');
+    // Unpack solid models.pak.gz (109 meshopt+quantized GLBs from ONE HTTP download!)
+    if (modelsPak) {
+      const dv = new DataView(modelsPak);
+      const td = new TextDecoder();
+      const count = dv.getUint32(4, true);
+      let off = 8;
+      const items: { cat: string; name: string; ab: ArrayBuffer }[] = [];
+      for (let i = 0; i < count; i++) {
+        const nl = dv.getUint16(off, true); off += 2;
+        const key = td.decode(new Uint8Array(modelsPak, off, nl)); off += nl;
+        const bl = dv.getUint32(off, true); off += 4;
+        const slash = key.indexOf('/');
+        items.push({
+          cat: slash > 0 ? key.slice(0, slash) : 'buildings',
+          name: slash > 0 ? key.slice(slash + 1) : key,
+          ab: modelsPak.slice(off, off + bl),
+        });
+        off += bl;
       }
-    };
-    await Promise.all(Array.from({ length: 8 }, worker));
 
-    // Load all 16 rest-pose unit meshes
-    await Promise.all(UNIT_BODIES.map(async (u) => {
+      let done = 0;
+      const batchSize = 8;
+      for (let i = 0; i < items.length; i += batchSize) {
+        const slice = items.slice(i, i + batchSize);
+        await Promise.all(slice.map(async (it) => {
+          try {
+            const g = await gl.parseAsync(it.ab, '');
+            const e = lib.adopt(g.scene, it.cat === 'siege');
+            if (e) {
+              const meta = lib.info[it.name] || {};
+              e.fp = meta.footprint || [1, 1];
+              lib.models.set(it.name, e);
+            } else lib.failed.push(it.name);
+          } catch {
+            lib.failed.push(it.name);
+          }
+          done++;
+        }));
+        onProgress(0.3 + (done / items.length) * 0.56, 'رمزگشایی مدل‌های سه‌بعدی قلعه...');
+      }
+    }
+
+    // Unpack solid quantized units.pak.gz (16 rest-pose unit meshes from ONE 66 KB file!)
+    onProgress(0.9, 'آماده‌سازی پادشاه و شهروندان...');
+    if (unitsPak) {
       try {
-        const [meta, buf] = await Promise.all([
-          fetch(`${BASE}models/units/${u}.json`).then((r) => r.json()),
-          fetch(`${BASE}models/units/${u}.bin`).then((r) => r.arrayBuffer()),
-        ]);
-        lib.unitGeo.set(u, buildUnitGeo(meta, buf));
+        unpackUnits(unitsPak, lib.unitGeo);
       } catch {
-        lib.failed.push('unit:' + u);
+        lib.failed.push('units.pak');
       }
-      onProgress(++done / total, 'بارگذاری سپاه و شهروندان');
-    }));
+    }
 
     await Promise.all(coreTexPromises);
     if (lib.failed.length > 0) lib.usingFallback = true;
     lib.horse = buildHorse(false);
     lib.warhorse = buildHorse(true);
     if (lib.unitGeo.size === 0) lib.unitGeo.set('peasant', buildFallbackBody());
+    onProgress(1, 'سرزمین آماده است');
     return lib;
   }
 
   /**
-   * Adopt a glTF scene into ONE grouped BufferGeometry, collapsing duplicate material keys
-   * (e.g. `m15d319f2ea.001`, `.002` -> single `Iron` group) to cut GPU draw calls dramatically
-   * while keeping EVERY distinct PBR material intact!
+   * Adopt a glTF scene into ONE grouped BufferGeometry per unique PBR material.
+   * Correctly un-normalizes KHR_mesh_quantization Int16/Int8 attributes BEFORE applying matrixWorld.
    */
   adopt(scene: THREE.Object3D, keepMats = false): ModelEntry | null {
     const buckets = new Map<string, { mat: THREE.Material; geoms: THREE.BufferGeometry[] }>();
@@ -220,9 +231,7 @@ export class AssetLib {
     scene.traverse((o) => {
       const mesh = o as THREE.Mesh;
       if (!mesh.isMesh) return;
-      const src0 = mesh.geometry.clone();
-      src0.applyMatrix4(mesh.matrixWorld);
-      const g = normalizeGeo(src0);
+      const g = normalizeGeo(mesh.geometry, mesh.matrixWorld);
       if (g.getAttribute('uv') && g.getAttribute('normal') && !keepMats) {
         try { g.computeTangents(); } catch { /* ignore */ }
       }
@@ -235,7 +244,6 @@ export class AssetLib {
           const isIron = /iron|metal/i.test(key);
           m.roughness = isIron ? 0.45 : 0.82;
           m.metalness = isIron ? 0.62 : 0.04;
-          // Brighten Forma dark linear wood slightly so siege engines read clearly in sunlit desert
           if (m.color && !isIron) m.color.multiplyScalar(1.38);
           bk = { mat: m, geoms: [] };
           buckets.set(key, bk);
@@ -254,7 +262,6 @@ export class AssetLib {
 
     const mergedPerMat: THREE.BufferGeometry[] = [];
     const mats: THREE.Material[] = [];
-    // Ensure consistent tangent attribute across all groups before merging
     let allHaveTangent = true;
     for (const bk of buckets.values()) {
       for (const g of bk.geoms) if (!g.getAttribute('tangent')) allHaveTangent = false;
@@ -275,11 +282,10 @@ export class AssetLib {
     return { geo, mats, h: bb.max.y, fp: [1, 1], radius: geo.boundingSphere!.radius };
   }
 
-  fallbackModel(name: string, fp: [number, number], h = 1.3): ModelEntry {
+  fallbackModel(_name: string, fp: [number, number], h = 1.3): ModelEntry {
     const g = new THREE.BoxGeometry(fp[0] * 0.9, h, fp[1] * 0.9);
     g.translate(fp[0] / 2, h / 2, -fp[1] / 2);
     g.computeBoundingSphere();
-    void name;
     return { geo: g, mats: [FALLBACK_MAT], h, fp, radius: g.boundingSphere!.radius, fallback: true };
   }
 
@@ -293,19 +299,33 @@ export class AssetLib {
   }
 }
 
-function normalizeGeo(src: THREE.BufferGeometry): THREE.BufferGeometry {
+/**
+ * Un-normalize quantized attributes (Int16/Int8/Uint16) via fromBufferAttribute BEFORE
+ * transforming into world space — guarantees 0.1 mm accuracy with KHR_mesh_quantization.
+ */
+function normalizeGeo(src: THREE.BufferGeometry, worldMat: THREE.Matrix4): THREE.BufferGeometry {
   const pos = src.getAttribute('position'), n = pos.count, g = new THREE.BufferGeometry();
   const p = new Float32Array(n * 3), nr = new Float32Array(n * 3), uv = new Float32Array(n * 2);
   const sn = src.getAttribute('normal'), su = src.getAttribute('uv');
+  _nMat.getNormalMatrix(worldMat);
+
   for (let i = 0; i < n; i++) {
-    p[i * 3] = pos.getX(i); p[i * 3 + 1] = pos.getY(i); p[i * 3 + 2] = pos.getZ(i);
-    if (sn) { nr[i * 3] = sn.getX(i); nr[i * 3 + 1] = sn.getY(i); nr[i * 3 + 2] = sn.getZ(i); } else nr[i * 3 + 1] = 1;
-    if (su) { uv[i * 2] = su.getX(i); uv[i * 2 + 1] = su.getY(i); }
+    _v3.fromBufferAttribute(pos, i).applyMatrix4(worldMat);
+    p[i * 3] = _v3.x; p[i * 3 + 1] = _v3.y; p[i * 3 + 2] = _v3.z;
+    if (sn) {
+      _v3.fromBufferAttribute(sn, i).applyMatrix3(_nMat).normalize();
+      nr[i * 3] = _v3.x; nr[i * 3 + 1] = _v3.y; nr[i * 3 + 2] = _v3.z;
+    } else nr[i * 3 + 1] = 1;
+    if (su) {
+      _v2.fromBufferAttribute(su as THREE.BufferAttribute, i);
+      uv[i * 2] = _v2.x; uv[i * 2 + 1] = _v2.y;
+    }
   }
   g.setAttribute('position', new THREE.BufferAttribute(p, 3));
   g.setAttribute('normal', new THREE.BufferAttribute(nr, 3));
   g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-  const ic = src.index ? src.index.count : n, idx = new Uint32Array(ic);
+  const ic = src.index ? src.index.count : n;
+  const idx = n < 65535 ? new Uint16Array(ic) : new Uint32Array(ic);
   for (let i = 0; i < ic; i++) idx[i] = src.index ? src.index.getX(i) : i;
   g.setIndex(new THREE.BufferAttribute(idx, 1));
   if (!sn) g.computeVertexNormals();
@@ -314,43 +334,91 @@ function normalizeGeo(src: THREE.BufferGeometry): THREE.BufferGeometry {
 
 const FALLBACK_MAT = new THREE.MeshStandardMaterial({ color: 0xc2a06f, roughness: 0.9 });
 
-// ───────────── unit rig: bone ids → 5 rigid articulated parts ─────────────
+// ───────────── quantized planar SoA unit archive decoder (LCUN) ─────────────
 export const PART = { torso: 0, armR: 1, armL: 2, legR: 3, legL: 4, horseA: 5, horseB: 6 };
 const SHOULDER = 0.415, HIP = 0.285;
+const KNOWN_BONES = new Set([0, 2, 4, 5, 8, 9, 10, 32, 33, 34, 55, 56, 57, 58, 60, 61, 62, 63]);
 
-function buildUnitGeo(meta: { verts: number; indices: number }, buf: ArrayBuffer): THREE.BufferGeometry {
-  const V = meta.verts, I = meta.indices; let off = 0;
-  const pos = new Float32Array(buf, off, V * 3); off += V * 12;
-  const nrm = new Float32Array(buf, off, V * 3); off += V * 12;
-  const col = new Uint8Array(buf, off, V * 4); off += V * 4;
-  const bone = new Uint8Array(buf, off, V * 4); off += V * 4;
-  const idx = new Uint32Array(buf, off, I);
-  const c = new Float32Array(V * 3), part = new Float32Array(V), piv = new Float32Array(V * 3), k = new THREE.Color();
-  const known = new Set([0, 2, 4, 5, 8, 9, 10, 32, 33, 34, 55, 56, 57, 58, 60, 61, 62, 63]);
-  for (let v = 0; v < V; v++) {
-    k.setRGB(col[v * 4] / 255, col[v * 4 + 1] / 255, col[v * 4 + 2] / 255, THREE.SRGBColorSpace);
-    c[v * 3] = k.r; c[v * 3 + 1] = k.g; c[v * 3 + 2] = k.b;
-    const b = bone[v * 4], x = pos[v * 3], y = pos[v * 3 + 1];
-    let p = 0;
-    if ((b >= 8 && b <= 10) || (!known.has(b) && y > 0.3 && Math.abs(x) > 0.055 && b !== 5)) p = x > 0 ? 1 : 2;
-    else if (b >= 32 && b <= 34) p = 2;
-    else if (b >= 55 && b <= 58) p = 3;
-    else if (b >= 60 && b <= 63) p = 4;
-    else if (!known.has(b) && y < 0.285 && y > 0.0) p = x >= 0 ? 3 : 4;
-    part[v] = p;
-    if (p === 1 || p === 2) { piv[v * 3] = p === 1 ? 0.045 : -0.045; piv[v * 3 + 1] = SHOULDER; piv[v * 3 + 2] = -0.012; }
-    else if (p === 3 || p === 4) { piv[v * 3] = p === 3 ? 0.03 : -0.03; piv[v * 3 + 1] = HIP; }
+function unpackUnits(ab: ArrayBuffer, out: Map<string, THREE.BufferGeometry>) {
+  const dv = new DataView(ab);
+  const u8 = new Uint8Array(ab);
+  const i8 = new Int8Array(ab);
+  const td = new TextDecoder();
+  if (td.decode(u8.subarray(0, 4)) !== 'LCUN') throw new Error('Invalid units.pak header');
+  const count = dv.getUint32(4, true);
+  let off = 8;
+  const kCol = new THREE.Color();
+
+  for (let u = 0; u < count; u++) {
+    const nl = dv.getUint16(off, true); off += 2;
+    const name = td.decode(u8.subarray(off, off + nl)); off += nl;
+    const V = dv.getUint32(off, true); off += 4;
+    const I = dv.getUint32(off, true); off += 4;
+    const minX = dv.getFloat32(off, true), minY = dv.getFloat32(off + 4, true), minZ = dv.getFloat32(off + 8, true);
+    const spX = dv.getFloat32(off + 12, true), spY = dv.getFloat32(off + 16, true), spZ = dv.getFloat32(off + 20, true);
+    off += 24;
+
+    const pxHi = off; off += V; const pxLo = off; off += V;
+    const pyHi = off; off += V; const pyLo = off; off += V;
+    const pzHi = off; off += V; const pzLo = off; off += V;
+    const nxOff = off; off += V; const nyOff = off; off += V; const nzOff = off; off += V;
+    const rOff = off; off += V; const gOff = off; off += V; const bOff = off; off += V;
+    const bnOff = off; off += V;
+    const iHi = off; off += I; const iLo = off; off += I;
+
+    const pos = new Float32Array(V * 3);
+    const nrm = new Float32Array(V * 3);
+    const col = new Float32Array(V * 3);
+    const part = new Float32Array(V);
+    const piv = new Float32Array(V * 3);
+
+    let qx = 0, qy = 0, qz = 0;
+    for (let v = 0; v < V; v++) {
+      qx = (qx + ((u8[pxHi + v] << 8) | u8[pxLo + v])) & 0xffff;
+      qy = (qy + ((u8[pyHi + v] << 8) | u8[pyLo + v])) & 0xffff;
+      qz = (qz + ((u8[pzHi + v] << 8) | u8[pzLo + v])) & 0xffff;
+      const x = minX + (qx / 65535) * spX;
+      const y = minY + (qy / 65535) * spY;
+      const z = minZ + (qz / 65535) * spZ;
+      pos[v * 3] = x; pos[v * 3 + 1] = y; pos[v * 3 + 2] = z;
+
+      const nx = i8[nxOff + v] / 127, ny = i8[nyOff + v] / 127, nz = i8[nzOff + v] / 127;
+      const nl2 = Math.hypot(nx, ny, nz) || 1;
+      nrm[v * 3] = nx / nl2; nrm[v * 3 + 1] = ny / nl2; nrm[v * 3 + 2] = nz / nl2;
+
+      kCol.setRGB(u8[rOff + v] / 255, u8[gOff + v] / 255, u8[bOff + v] / 255, THREE.SRGBColorSpace);
+      col[v * 3] = kCol.r; col[v * 3 + 1] = kCol.g; col[v * 3 + 2] = kCol.b;
+
+      const b = u8[bnOff + v];
+      let p = 0;
+      if ((b >= 8 && b <= 10) || (!KNOWN_BONES.has(b) && y > 0.3 && Math.abs(x) > 0.055 && b !== 5)) p = x > 0 ? 1 : 2;
+      else if (b >= 32 && b <= 34) p = 2;
+      else if (b >= 55 && b <= 58) p = 3;
+      else if (b >= 60 && b <= 63) p = 4;
+      else if (!KNOWN_BONES.has(b) && y < 0.285 && y > 0.0) p = x >= 0 ? 3 : 4;
+      part[v] = p;
+      if (p === 1 || p === 2) { piv[v * 3] = p === 1 ? 0.045 : -0.045; piv[v * 3 + 1] = SHOULDER; piv[v * 3 + 2] = -0.012; }
+      else if (p === 3 || p === 4) { piv[v * 3] = p === 3 ? 0.03 : -0.03; piv[v * 3 + 1] = HIP; }
+    }
+
+    const idx = new Uint16Array(I);
+    let curI = 0;
+    for (let i = 0; i < I; i++) {
+      curI = (curI + ((u8[iHi + i] << 8) | u8[iLo + i])) & 0xffff;
+      idx[i] = curI;
+    }
+
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    g.setAttribute('aPart', new THREE.BufferAttribute(part, 1));
+    g.setAttribute('aPivot', new THREE.BufferAttribute(piv, 3));
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    g.computeBoundingSphere();
+    g.boundingSphere!.radius = 0.9;
+    out.set(name, g);
   }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(pos.slice(), 3));
-  g.setAttribute('normal', new THREE.BufferAttribute(nrm.slice(), 3));
-  g.setAttribute('color', new THREE.BufferAttribute(c, 3));
-  g.setAttribute('aPart', new THREE.BufferAttribute(part, 1));
-  g.setAttribute('aPivot', new THREE.BufferAttribute(piv, 3));
-  g.setIndex(new THREE.BufferAttribute(idx.slice(), 1));
-  g.computeBoundingSphere();
-  g.boundingSphere!.radius = 0.9;
-  return g;
 }
 
 function tagGeo(g: THREE.BufferGeometry, color: number, part: number, pivot: [number, number, number]) {
@@ -368,7 +436,7 @@ function tagGeo(g: THREE.BufferGeometry, color: number, part: number, pivot: [nu
   return g;
 }
 
-/** Sculpted original horse (desert stallion or armored knight charger with caparison & steel chanfron). */
+/** Sculpted original horse (desert stallion or armored knight charger). */
 function buildHorse(armored: boolean): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
   const coat = armored ? 0x4b3526 : 0x7c4e29;
@@ -384,7 +452,6 @@ function buildHorse(armored: boolean): THREE.BufferGeometry {
   chest.scale(0.95, 1.0, 1.15); chest.translate(0, 0.34, 0.19);
   parts.push(tagGeo(chest, armored ? steel : coat, 0, [0, 0, 0]));
 
-  // Saddle & blanket / armored caparison
   const saddle = new THREE.BoxGeometry(0.225, armored ? 0.19 : 0.11, armored ? 0.44 : 0.24);
   saddle.translate(0, armored ? 0.31 : 0.37, -0.01);
   parts.push(tagGeo(saddle, cloth, 0, [0, 0, 0]));
@@ -491,7 +558,6 @@ void computeAnim(){
     a = sw*0.95*s2*amp;
     animR=rotX(a);
   } else {
-    // Subtle breathing on idle / forward lean during melee strike
     if(st<0.5) animBob=vec3(0.0,sw*0.004,0.0);
     if(st>1.5 && st<2.5){
       float k=fract(ph);

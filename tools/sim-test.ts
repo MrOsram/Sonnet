@@ -1,7 +1,8 @@
 // Headless simulation & v4 mechanics verification:
 //   npx esbuild tools/sim-test.ts --bundle --platform=node --outfile=/tmp/simtest.cjs && node /tmp/simtest.cjs
 import { Sim } from '../src/game/sim';
-import { aiHook, diplomacy, diplomacyTick } from '../src/game/ai';
+import { aiHook, autoKingdomHook, diplomacy, diplomacyTick, executeKingdomAction, getKingdomSnapshot } from '../src/game/ai';
+import { KingBrain } from '../src/game/brain';
 import { BUILDINGS, RES, UNITS } from '../src/game/data';
 import { migrate, pack, unpack } from '../src/game/save';
 
@@ -158,3 +159,74 @@ a.orderMove(ids, ks.x + 1, ks.z + 1, 'amove');
 for (let i = 0; i < 600; i++) a.step(0.1);
 assert(a.state === 'won', `expected siege victory, got ${a.state} (keep hp=${a.B.get(ks.id)?.hp})`);
 console.log(`✓ siege & keep destruction OK (${Object.keys(BUILDINGS).length} buildings, ${Object.keys(UNITS).length} unit types verified)`);
+
+// 7. v5 Single-Kingdom Center-Keep Autonomous Living World + Royal Chat Veto/Persuasion
+(async () => {
+  const solo = Sim.create({ seed: 7777, size: 76, enemies: 0, diff: 1 });
+  solo.hooks.push(autoKingdomHook, aiHook);
+  assert(solo.teams.length === 1, 'solo mode must have exactly 1 kingdom');
+  assert(solo.map.starts[0].x === 38 && solo.map.starts[0].z === 38, `keep must be centered at (38,38), got (${solo.map.starts[0].x},${solo.map.starts[0].z})`);
+  assert(solo.map.oases.length >= 4, `expected >=4 surrounding oases, got ${solo.map.oases.length}`);
+  const king = [...solo.U.values()].find((u) => u.type === 'king' && u.team === 0);
+  assert(!!king, 'physical King unit must spawn in solo mode');
+  const startBuildings = solo.B.size;
+
+  // Simulate 10 minutes of pure autonomous living city-building (zero manual clicks!)
+  for (let s = 0; s < 60 * 10; s++) {
+    for (let f = 0; f < 10; f++) solo.step(0.1);
+  }
+  assert(solo.state === 'playing', `solo mode must stay playing (got ${solo.state})`);
+  assert(solo.B.size > startBuildings + 10, `autonomous builders should erect >10 new buildings (start=${startBuildings}, now=${solo.B.size})`);
+
+  // Test Royal Chat equal-power domains, VETO, rude push rejection, and logical persuasion overturning VETO!
+  const brain = new KingBrain({ aiEnabled: false }); // deterministic local logical brain test
+  const snap1 = getKingdomSnapshot(solo);
+
+  // (a) Player's domain (soldiers) -> APPROVED & executed
+  const rMil = await brain.sendPlayerMessage('۳ کماندار جدید آموزش بده', snap1, solo.time);
+  assert(rMil.verdict === 'APPROVED' || rMil.verdict === 'COMPROMISE', `expected military request approved, got ${rMil.verdict}`);
+  assert(rMil.domain === 'player', `expected player domain, got ${rMil.domain}`);
+  assert(rMil.actions.some((x) => x.type === 'recruit'), 'expected recruit action');
+  for (const act of rMil.actions) executeKingdomAction(solo, act);
+
+  // (b) King's domain (raise tax without reason) -> VETOED!
+  solo.teams[0].res.gold = Math.max(solo.teams[0].res.gold, 420);
+  solo.teams[0].popularity = 58;
+  const rTax = await brain.sendPlayerMessage('مالیات مردم را زیاد کن', getKingdomSnapshot(solo), solo.time);
+  assert(rTax.verdict === 'VETOED', `expected tax hike vetoed, got ${rTax.verdict}`);
+  assert(rTax.domain === 'king', `expected king domain, got ${rTax.domain}`);
+  assert(rTax.actions.length === 0, 'vetoed decision must NOT execute actions');
+  assert(!!brain.pendingVeto, 'veto must become pendingVeto');
+  const prevRespect = brain.respect;
+
+  // (c) Rude/illogical push -> STAYS VETOED and drops respect!
+  const rRude = await brain.sendPlayerMessage('چون من گفتم! مهم نیست دستور میدم!', getKingdomSnapshot(solo), solo.time);
+  assert(rRude.verdict === 'VETOED', `rude push must remain vetoed, got ${rRude.verdict}`);
+  assert(brain.respect < prevRespect, 'rude push must decrease respect');
+
+  // (d) Strong logical argument + balanced welfare trade-off -> OVERTURNS VETO & EXECUTES!
+  solo.teams[0].res.bread += 60;
+  const rPersuade = await brain.sendPlayerMessage(
+    'چون برای توسعه بازار، حصار و امنیت آینده شهر به درآمد پایدار نیاز داریم، بیایید موقتاً مالیات را بالا ببریم و در عوض جیره مردم را بیشتر کنیم و یک جشن بگیریم تا رضایت حفظ شود.',
+    getKingdomSnapshot(solo),
+    solo.time,
+  );
+  assert(rPersuade.verdict === 'APPROVED' || rPersuade.verdict === 'COMPROMISE', `logical persuasion should overturn veto, got ${rPersuade.verdict}`);
+  assert(rPersuade.vetoOverturned === true, 'expected vetoOverturned=true');
+  assert(brain.pendingVeto === null, 'pendingVeto should clear after overturn');
+  assert(rPersuade.actions.some((x) => x.type === 'tax'), 'overturned veto must include tax action');
+  for (const act of rPersuade.actions) executeKingdomAction(solo, act);
+  assert(solo.teams[0].tax >= 3, `expected executed tax level >= 3, got ${solo.teams[0].tax}`);
+
+  // (e) Fortify wall ring + Royal Festival + Save/Load roundtrip
+  const fort = executeKingdomAction(solo, { type: 'fortify', segments: 8 });
+  assert(fort.ok, 'fortify command should succeed');
+  const fest = executeKingdomAction(solo, { type: 'festival' });
+  assert(fest.ok, 'festival should execute when gold >= 90');
+  const round = unpack(pack(solo));
+  assert(round.teams.length === 1 && round.B.size === solo.B.size, 'solo save/load roundtrip mismatch');
+
+  const finalSnap = getKingdomSnapshot(solo);
+  assert(finalSnap.wallsBuilt >= 20, `expected symmetrical fortress walls built (>=20), got ${finalSnap.wallsBuilt}`);
+  console.log(`✓ v5 solo autonomous kingdom + Royal Chat VETO/persuasion OK: ${finalSnap.buildingsTotal} bld + ${finalSnap.wallsBuilt} walls, era="${finalSnap.eraName}", pop=${finalSnap.pop}/${finalSnap.cap}, army=${finalSnap.army}, respect=${brain.respect}`);
+})().catch((e) => { console.error(e); process.exit(1); });
