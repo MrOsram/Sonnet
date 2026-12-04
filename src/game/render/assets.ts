@@ -1,7 +1,4 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { TILE_FILES } from '../data';
 
 export const BASE = 'crusader/';
@@ -15,14 +12,24 @@ export interface ModelEntry {
   radius: number;
   fallback?: boolean;
 }
-interface MatSpec {
-  name: string;
-  roughness: number;
-  col?: string;
-  nrm?: string;
-  span?: number;
-  emissive?: number[];
-  emissiveStrength?: number;
+interface CompactMatSpec {
+  n: string;
+  r: number;
+  c?: string;
+  m?: string;
+  rgb?: [number, number, number];
+  s?: number;
+  e?: number[];
+  es?: number;
+}
+interface LcmMeta {
+  models: string[];
+  mats: Record<string, CompactMatSpec>;
+  siege: Record<string, [number, number, number]>;
+  matNames: string[];
+  fp: Record<string, [number, number]>;
+  units: [string, number, number, number, number, number, number, number, number][];
+  parents: number[];
 }
 
 export const UNIT_BODIES = [
@@ -35,9 +42,91 @@ const METAL_RE = /iron|steel|metal|blade|sword|chain|brass|gold|bell|scale|anvil
 const FOLIAGE_RE = /leaf|leaves|frond|bush|hedge|foliage|canopy|crown|grass|hops|vine|bloom|flower/i;
 const ROOF_WARM_RE = /castle|stone|plaster|thatch|wheat|keep|deck/i;
 
-const _v3 = new THREE.Vector3();
-const _v2 = new THREE.Vector2();
-const _nMat = new THREE.Matrix3();
+const MAXQ = 65535;
+const UV_SCALE = 4096;
+
+// 24 orthogonal sign/axis UV projection modes matching compress-lcmb.mjs
+const UV_MODES: [number, number, number, number][] = [];
+for (let au = 0; au < 3; au++) {
+  for (let av = 0; av < 3; av++) {
+    if (au !== av) {
+      for (const su of [1, -1]) for (const sv of [1, -1]) UV_MODES.push([au, su, av, sv]);
+    }
+  }
+}
+
+// 6 right-handed outward cube faces (bit0=e1, bit1=e2, bit2=e3, det>0)
+const CUBE_FACES = [
+  [0, 1, 5, 4],
+  [2, 6, 7, 3],
+  [0, 4, 6, 2],
+  [1, 3, 7, 5],
+  [0, 2, 3, 1],
+  [4, 5, 7, 6],
+] as const;
+
+type Vec3 = [number, number, number];
+type Vec2 = [number, number];
+interface DecodedTri {
+  mid: number;
+  p0: Vec3; p1: Vec3; p2: Vec3;
+  n0: Vec3; n1: Vec3; n2: Vec3;
+  u0: Vec2; u1: Vec2; u2: Vec2;
+}
+
+class ByteReader {
+  p = 0;
+  constructor(private readonly u8: Uint8Array) {}
+  byte(): number { return this.u8[this.p++]; }
+  uvar(): number {
+    let r = 0, s = 0, b: number;
+    do { b = this.u8[this.p++]; r |= (b & 0x7f) << s; s += 7; } while (b & 0x80);
+    return r >>> 0;
+  }
+  zig(): number {
+    const u = this.uvar();
+    return (u >>> 1) ^ -(u & 1);
+  }
+}
+
+function unzig16(u: number): number { return (u >>> 1) ^ -(u & 1); }
+
+function faceNormal(a: Vec3, b: Vec3, c: Vec3): Vec3 {
+  const e1x = b[0] - a[0], e1y = b[1] - a[1], e1z = b[2] - a[2];
+  const e2x = c[0] - a[0], e2y = c[1] - a[1], e2z = c[2] - a[2];
+  const nx = e1y * e2z - e1z * e2y;
+  const ny = e1z * e2x - e1x * e2z;
+  const nz = e1x * e2y - e1y * e2x;
+  const l = Math.hypot(nx, ny, nz);
+  return l > 1e-12 ? [nx / l, ny / l, nz / l] : [0, 1, 0];
+}
+
+function decodeOct16(ix: number, iy: number): Vec3 {
+  let ox = ix / 32767, oy = iy / 32767;
+  const nz = 1 - Math.abs(ox) - Math.abs(oy);
+  if (nz < 0) {
+    const tx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1);
+    const ty = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1);
+    ox = tx; oy = ty;
+  }
+  const l = Math.hypot(ox, oy, nz) || 1;
+  return [ox / l, oy / l, nz / l];
+}
+
+function evalUv(tup: [number, number, number], p: Vec3): Vec2 {
+  const m = UV_MODES[tup[0]];
+  return [m[1] * p[m[0]] + tup[1], m[3] * p[m[2]] + tup[2]];
+}
+
+function readBoxUv(r: ByteReader, prev: number[]): number[] {
+  const fl = r.uvar();
+  if (fl === 2) return prev;
+  if (fl === 1) {
+    const a = r.uvar() - 2, b = r.uvar() - 2, c = r.uvar() - 2;
+    return [a, a, b, b, c, c];
+  }
+  return [r.uvar() - 2, r.uvar() - 2, r.uvar() - 2, r.uvar() - 2, r.uvar() - 2, r.uvar() - 2];
+}
 
 async function fetchGunzip(url: string): Promise<ArrayBuffer> {
   const res = await fetch(url);
@@ -63,33 +152,18 @@ export class AssetLib {
   warhorse!: THREE.BufferGeometry;
   failed: string[] = [];
   usingFallback = false;
-  info: Record<string, any> = {};
+  info: Record<string, { footprint: [number, number] }> = {};
   anisotropy = 4;
 
   static async load(onProgress: (p: number, label: string) => void, anisotropy: number): Promise<AssetLib> {
     const lib = new AssetLib();
     lib.anisotropy = anisotropy;
     const tl = new THREE.TextureLoader();
-    const gl = new GLTFLoader();
-    await MeshoptDecoder.ready;
-    gl.setMeshoptDecoder(MeshoptDecoder);
 
-    onProgress(0.08, 'دریافت بسته‌های فشرده سه‌بعدی...');
-    let specs: Record<string, MatSpec> = {};
-    let modelsPak: ArrayBuffer | null = null;
-    let unitsPak: ArrayBuffer | null = null;
-
+    onProgress(0.08, 'دریافت بسته فشرده سه‌بعدی...');
+    let bundleAb: ArrayBuffer | null = null;
     try {
-      const [mInfo, mSpecs, mPak, uPak] = await Promise.all([
-        fetch(BASE + 'models/models.json').then((r) => r.json()),
-        fetch(BASE + 'models/materials.json').then((r) => r.json()),
-        fetchGunzip(BASE + 'models/models.pak.gz'),
-        fetchGunzip(BASE + 'models/units.pak.gz'),
-      ]);
-      lib.info = mInfo;
-      specs = mSpecs;
-      modelsPak = mPak;
-      unitsPak = uPak;
+      bundleAb = await fetchGunzip(BASE + 'models/crusader.lcmb.gz');
     } catch {
       lib.usingFallback = true;
     }
@@ -119,35 +193,6 @@ export class AssetLib {
       return t;
     };
 
-    // Build all 106 Fiefdom baked PBR materials (sharing deduplicated WebP GPU textures!)
-    for (const [key, spec] of Object.entries(specs)) {
-      const isMetal = METAL_RE.test(spec.name);
-      const isFoliage = FOLIAGE_RE.test(spec.name);
-      const rough = isMetal
-        ? Math.min(0.48, spec.roughness ?? 0.45)
-        : Math.max(0.55, Math.min(0.98, spec.roughness ?? 0.86));
-      const m = new THREE.MeshStandardMaterial({
-        roughness: rough,
-        metalness: isMetal ? 0.58 : 0.0,
-        side: THREE.DoubleSide,
-      });
-      if (spec.emissive) {
-        m.color.setRGB(0.15, 0.05, 0.0);
-        m.emissive.setRGB(spec.emissive[0], spec.emissive[1], spec.emissive[2]);
-        m.emissiveIntensity = Math.min(2.8, Math.max(1.1, (spec.emissiveStrength ?? 2.2) / 2.2));
-        m.roughness = 0.6;
-      } else if (spec.col && spec.nrm) {
-        const sp = spec.span ?? 4;
-        m.map = loadTex(spec.col, true, sp, false);
-        m.normalMap = loadTex(spec.nrm, false, sp, false);
-        const ns = isFoliage ? 0.65 : ROOF_WARM_RE.test(spec.name) ? 1.15 : 0.95;
-        m.normalScale.set(ns, ns);
-        if (isFoliage) m.color.setRGB(1.04, 1.07, 0.96);
-      }
-      m.name = spec.name;
-      lib.materials.set(key, m);
-    }
-
     // Terrain colour + normal + oasis water maps (awaited before first frame)
     lib.terrainTex = TILE_FILES.map((f) => loadTex(`textures/terrain/${f}.webp`, true, 1, true));
     lib.terrainNrm = {
@@ -159,55 +204,12 @@ export class AssetLib {
     lib.waterCol = loadTex('textures/terrain/water.webp', true, 1, true);
     lib.waterNrm = loadTex('textures/terrain/water_nrm.webp', false, 1, true);
 
-    // Unpack solid models.pak.gz (109 meshopt+quantized GLBs from ONE HTTP download!)
-    if (modelsPak) {
-      const dv = new DataView(modelsPak);
-      const td = new TextDecoder();
-      const count = dv.getUint32(4, true);
-      let off = 8;
-      const items: { cat: string; name: string; ab: ArrayBuffer }[] = [];
-      for (let i = 0; i < count; i++) {
-        const nl = dv.getUint16(off, true); off += 2;
-        const key = td.decode(new Uint8Array(modelsPak, off, nl)); off += nl;
-        const bl = dv.getUint32(off, true); off += 4;
-        const slash = key.indexOf('/');
-        items.push({
-          cat: slash > 0 ? key.slice(0, slash) : 'buildings',
-          name: slash > 0 ? key.slice(slash + 1) : key,
-          ab: modelsPak.slice(off, off + bl),
-        });
-        off += bl;
-      }
-
-      let done = 0;
-      const batchSize = 8;
-      for (let i = 0; i < items.length; i += batchSize) {
-        const slice = items.slice(i, i + batchSize);
-        await Promise.all(slice.map(async (it) => {
-          try {
-            const g = await gl.parseAsync(it.ab, '');
-            const e = lib.adopt(g.scene, it.cat === 'siege');
-            if (e) {
-              const meta = lib.info[it.name] || {};
-              e.fp = meta.footprint || [1, 1];
-              lib.models.set(it.name, e);
-            } else lib.failed.push(it.name);
-          } catch {
-            lib.failed.push(it.name);
-          }
-          done++;
-        }));
-        onProgress(0.3 + (done / items.length) * 0.56, 'رمزگشایی مدل‌های سه‌بعدی قلعه...');
-      }
-    }
-
-    // Unpack solid quantized units.pak.gz (16 rest-pose unit meshes from ONE 66 KB file!)
-    onProgress(0.9, 'آماده‌سازی پادشاه و شهروندان...');
-    if (unitsPak) {
+    // Unpack solid LCM4 archive (109 buildings + 16 units + all PBR metadata in ONE download!)
+    if (bundleAb) {
       try {
-        unpackUnits(unitsPak, lib.unitGeo);
+        unpackLcm4(bundleAb, lib, loadTex, onProgress);
       } catch {
-        lib.failed.push('units.pak');
+        lib.failed.push('crusader.lcmb.gz');
       }
     }
 
@@ -220,68 +222,6 @@ export class AssetLib {
     return lib;
   }
 
-  /**
-   * Adopt a glTF scene into ONE grouped BufferGeometry per unique PBR material.
-   * Correctly un-normalizes KHR_mesh_quantization Int16/Int8 attributes BEFORE applying matrixWorld.
-   */
-  adopt(scene: THREE.Object3D, keepMats = false): ModelEntry | null {
-    const buckets = new Map<string, { mat: THREE.Material; geoms: THREE.BufferGeometry[] }>();
-    let siegeIdx = 0;
-    scene.updateMatrixWorld(true);
-    scene.traverse((o) => {
-      const mesh = o as THREE.Mesh;
-      if (!mesh.isMesh) return;
-      const g = normalizeGeo(mesh.geometry, mesh.matrixWorld);
-      if (g.getAttribute('uv') && g.getAttribute('normal') && !keepMats) {
-        try { g.computeTangents(); } catch { /* ignore */ }
-      }
-      const src = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as THREE.Material;
-      if (keepMats) {
-        const key = src.name || `s_${siegeIdx++}`;
-        let bk = buckets.get(key);
-        if (!bk) {
-          const m = (src as THREE.MeshStandardMaterial).clone();
-          const isIron = /iron|metal/i.test(key);
-          m.roughness = isIron ? 0.45 : 0.82;
-          m.metalness = isIron ? 0.62 : 0.04;
-          if (m.color && !isIron) m.color.multiplyScalar(1.38);
-          bk = { mat: m, geoms: [] };
-          buckets.set(key, bk);
-        }
-        bk.geoms.push(g);
-      } else {
-        const key = (src?.name || '').replace(/\.\d+$/, '');
-        const resolved = this.materials.get(key) ?? FALLBACK_MAT;
-        const bKey = this.materials.has(key) ? key : '__fallback';
-        let bk = buckets.get(bKey);
-        if (!bk) { bk = { mat: resolved, geoms: [] }; buckets.set(bKey, bk); }
-        bk.geoms.push(g);
-      }
-    });
-    if (!buckets.size) return null;
-
-    const mergedPerMat: THREE.BufferGeometry[] = [];
-    const mats: THREE.Material[] = [];
-    let allHaveTangent = true;
-    for (const bk of buckets.values()) {
-      for (const g of bk.geoms) if (!g.getAttribute('tangent')) allHaveTangent = false;
-    }
-    for (const bk of buckets.values()) {
-      for (const g of bk.geoms) if (!allHaveTangent && g.getAttribute('tangent')) g.deleteAttribute('tangent');
-      const one = bk.geoms.length === 1 ? bk.geoms[0] : mergeGeometries(bk.geoms, false);
-      if (!one) continue;
-      mergedPerMat.push(one);
-      mats.push(bk.mat);
-    }
-    if (!mergedPerMat.length) return null;
-    const geo = mergedPerMat.length === 1 ? mergedPerMat[0] : mergeGeometries(mergedPerMat, true);
-    if (!geo) return null;
-    geo.computeBoundingBox();
-    geo.computeBoundingSphere();
-    const bb = geo.boundingBox!;
-    return { geo, mats, h: bb.max.y, fp: [1, 1], radius: geo.boundingSphere!.radius };
-  }
-
   fallbackModel(_name: string, fp: [number, number], h = 1.3): ModelEntry {
     const g = new THREE.BoxGeometry(fp[0] * 0.9, h, fp[1] * 0.9);
     g.translate(fp[0] / 2, h / 2, -fp[1] / 2);
@@ -292,79 +232,434 @@ export class AssetLib {
   get(name: string, fp?: [number, number]): ModelEntry {
     let e = this.models.get(name);
     if (!e) {
-      e = this.fallbackModel(name, fp || (this.info[name]?.footprint as [number, number]) || [1, 1]);
+      e = this.fallbackModel(name, fp || this.info[name]?.footprint || [1, 1]);
       this.models.set(name, e);
     }
     return e;
   }
 }
 
-/**
- * Un-normalize quantized attributes (Int16/Int8/Uint16) via fromBufferAttribute BEFORE
- * transforming into world space — guarantees 0.1 mm accuracy with KHR_mesh_quantization.
- */
-function normalizeGeo(src: THREE.BufferGeometry, worldMat: THREE.Matrix4): THREE.BufferGeometry {
-  const pos = src.getAttribute('position'), n = pos.count, g = new THREE.BufferGeometry();
-  const p = new Float32Array(n * 3), nr = new Float32Array(n * 3), uv = new Float32Array(n * 2);
-  const sn = src.getAttribute('normal'), su = src.getAttribute('uv');
-  _nMat.getNormalMatrix(worldMat);
-
-  for (let i = 0; i < n; i++) {
-    _v3.fromBufferAttribute(pos, i).applyMatrix4(worldMat);
-    p[i * 3] = _v3.x; p[i * 3 + 1] = _v3.y; p[i * 3 + 2] = _v3.z;
-    if (sn) {
-      _v3.fromBufferAttribute(sn, i).applyMatrix3(_nMat).normalize();
-      nr[i * 3] = _v3.x; nr[i * 3 + 1] = _v3.y; nr[i * 3 + 2] = _v3.z;
-    } else nr[i * 3 + 1] = 1;
-    if (su) {
-      _v2.fromBufferAttribute(su as THREE.BufferAttribute, i);
-      uv[i * 2] = _v2.x; uv[i * 2 + 1] = _v2.y;
-    }
-  }
-  g.setAttribute('position', new THREE.BufferAttribute(p, 3));
-  g.setAttribute('normal', new THREE.BufferAttribute(nr, 3));
-  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-  const ic = src.index ? src.index.count : n;
-  const idx = n < 65535 ? new Uint16Array(ic) : new Uint32Array(ic);
-  for (let i = 0; i < ic; i++) idx[i] = src.index ? src.index.getX(i) : i;
-  g.setIndex(new THREE.BufferAttribute(idx, 1));
-  if (!sn) g.computeVertexNormals();
-  return g;
-}
-
 const FALLBACK_MAT = new THREE.MeshStandardMaterial({ color: 0xc2a06f, roughness: 0.9 });
 
-// ───────────── quantized planar SoA unit archive decoder (LCUN) ─────────────
+/** Build ONE grouped indexed BufferGeometry with per-material draw groups & normal-map tangents. */
+function buildModelEntry(
+  tris: DecodedTri[],
+  isSiege: boolean,
+  matById: THREE.Material[],
+  fp: [number, number],
+): ModelEntry | null {
+  if (!tris.length) return null;
+
+  // Group triangles by material ID
+  const byMat = new Map<number, DecodedTri[]>();
+  for (let i = 0; i < tris.length; i++) {
+    const t = tris[i];
+    let arr = byMat.get(t.mid);
+    if (!arr) { arr = []; byMat.set(t.mid, arr); }
+    arr.push(t);
+  }
+
+  interface BucketGeo {
+    mat: THREE.Material;
+    pos: Float32Array;
+    nrm: Float32Array;
+    uv: Float32Array;
+    tan: Float32Array | null;
+    idx: Uint32Array;
+  }
+  const buckets: BucketGeo[] = [];
+  let totalV = 0, totalI = 0, allHaveTan = !isSiege;
+
+  for (const [mid, mtris] of byMat) {
+    // Deduplicate identical (pos, nrm, uv) corners within the material bucket
+    const vMap = new Map<string, number>();
+    const posL: number[] = [];
+    const nrmL: number[] = [];
+    const uvL: number[] = [];
+    const idx = new Uint32Array(mtris.length * 3);
+    let vc = 0;
+
+    const addV = (p: Vec3, n: Vec3, u: Vec2): number => {
+      const k = `${p[0]}|${p[1]}|${p[2]}|${n[0]}|${n[1]}|${n[2]}|${u[0]}|${u[1]}`;
+      let id = vMap.get(k);
+      if (id === undefined) {
+        id = vc++;
+        vMap.set(k, id);
+        posL.push(p[0], p[1], p[2]);
+        nrmL.push(n[0], n[1], n[2]);
+        uvL.push(u[0], u[1]);
+      }
+      return id;
+    };
+
+    for (let i = 0; i < mtris.length; i++) {
+      const t = mtris[i];
+      idx[i * 3] = addV(t.p0, t.n0, t.u0);
+      idx[i * 3 + 1] = addV(t.p1, t.n1, t.u1);
+      idx[i * 3 + 2] = addV(t.p2, t.n2, t.u2);
+    }
+
+    const pos = new Float32Array(posL);
+    const nrm = new Float32Array(nrmL);
+    const uv = new Float32Array(uvL);
+    let tan: Float32Array | null = null;
+    if (!isSiege) {
+      try {
+        const tmp = new THREE.BufferGeometry();
+        tmp.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        tmp.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+        tmp.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+        tmp.setIndex(new THREE.BufferAttribute(idx, 1));
+        tmp.computeTangents();
+        const ta = tmp.getAttribute('tangent') as THREE.BufferAttribute | undefined;
+        if (ta) tan = ta.array as Float32Array;
+        else allHaveTan = false;
+      } catch {
+        allHaveTan = false;
+      }
+    }
+    buckets.push({ mat: matById[mid] || FALLBACK_MAT, pos, nrm, uv, tan, idx });
+    totalV += vc;
+    totalI += idx.length;
+  }
+
+  const mPos = new Float32Array(totalV * 3);
+  const mNrm = new Float32Array(totalV * 3);
+  const mUv = new Float32Array(totalV * 2);
+  const mTan = allHaveTan ? new Float32Array(totalV * 4) : null;
+  const mIdx = totalV < 65535 ? new Uint16Array(totalI) : new Uint32Array(totalI);
+  const mats: THREE.Material[] = [];
+  const geo = new THREE.BufferGeometry();
+
+  let vOff = 0, iOff = 0;
+  for (let b = 0; b < buckets.length; b++) {
+    const bk = buckets[b];
+    const vc = bk.pos.length / 3;
+    mPos.set(bk.pos, vOff * 3);
+    mNrm.set(bk.nrm, vOff * 3);
+    mUv.set(bk.uv, vOff * 2);
+    if (mTan && bk.tan) mTan.set(bk.tan, vOff * 4);
+    for (let i = 0; i < bk.idx.length; i++) mIdx[iOff + i] = bk.idx[i] + vOff;
+    geo.addGroup(iOff, bk.idx.length, b);
+    mats.push(bk.mat);
+    vOff += vc;
+    iOff += bk.idx.length;
+  }
+
+  geo.setAttribute('position', new THREE.BufferAttribute(mPos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(mNrm, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(mUv, 2));
+  if (mTan) geo.setAttribute('tangent', new THREE.BufferAttribute(mTan, 4));
+  geo.setIndex(new THREE.BufferAttribute(mIdx, 1));
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+  const bb = geo.boundingBox!;
+  return { geo, mats, h: bb.max.y, fp, radius: geo.boundingSphere!.radius };
+}
+
+/** Decode solid LCM4 bundle: PBR materials, 109 geometry models, and 16 global-planar LCUN units. */
+function unpackLcm4(
+  ab: ArrayBuffer,
+  lib: AssetLib,
+  loadTex: (path: string, srgb: boolean, span: number, awaitLoad?: boolean) => THREE.Texture,
+  onProgress: (p: number, label: string) => void,
+) {
+  const u8 = new Uint8Array(ab);
+  const dv = new DataView(ab);
+  const td = new TextDecoder();
+  if (td.decode(u8.subarray(0, 4)) !== 'LCM4') throw new Error('Invalid LCM4 magic');
+  const nStreams = dv.getUint32(4, true);
+  let off = 8 + nStreams * 4;
+  const sl: Uint8Array[] = [];
+  for (let i = 0; i < nStreams; i++) {
+    const len = dv.getUint32(8 + i * 4, true);
+    sl.push(u8.subarray(off, off + len));
+    off += len;
+  }
+
+  let si = 0;
+  const meta: LcmMeta = JSON.parse(td.decode(sl[si++]));
+  const boundsSl = sl[si++];
+  const boundsDv = new DataView(boundsSl.buffer, boundsSl.byteOffset, boundsSl.byteLength);
+  const nPalSl = sl[si++];
+  const nPalDv = new DataView(nPalSl.buffer, nPalSl.byteOffset, nPalSl.byteLength);
+
+  // Build footprints lookup
+  for (const [k, fp] of Object.entries(meta.fp)) lib.info[k] = { footprint: fp };
+
+  // Build all 106 Fiefdom baked PBR materials (inlining exact flat RGBs & skipping flat identity nrms!)
+  for (const [key, spec] of Object.entries(meta.mats)) {
+    const isMetal = METAL_RE.test(spec.n);
+    const isFoliage = FOLIAGE_RE.test(spec.n);
+    const rough = isMetal
+      ? Math.min(0.48, spec.r ?? 0.45)
+      : Math.max(0.55, Math.min(0.98, spec.r ?? 0.86));
+    const m = new THREE.MeshStandardMaterial({
+      roughness: rough,
+      metalness: isMetal ? 0.58 : 0.0,
+      side: THREE.DoubleSide,
+    });
+    if (spec.e) {
+      m.color.setRGB(0.15, 0.05, 0.0);
+      m.emissive.setRGB(spec.e[0], spec.e[1], spec.e[2]);
+      m.emissiveIntensity = Math.min(2.8, Math.max(1.1, (spec.es ?? 2.2) / 2.2));
+      m.roughness = 0.6;
+    } else {
+      const sp = spec.s ?? 4;
+      if (spec.rgb) {
+        m.color.setRGB(spec.rgb[0] / 255, spec.rgb[1] / 255, spec.rgb[2] / 255, THREE.SRGBColorSpace);
+        if (isFoliage) { m.color.r *= 1.04; m.color.g *= 1.07; m.color.b *= 0.96; }
+      } else if (spec.c) {
+        m.map = loadTex(`textures/buildings/${spec.c}.webp`, true, sp, false);
+        if (isFoliage) m.color.setRGB(1.04, 1.07, 0.96);
+      }
+      if (spec.m) {
+        m.normalMap = loadTex(`textures/buildings/${spec.m}.webp`, false, sp, false);
+        const ns = isFoliage ? 0.65 : ROOF_WARM_RE.test(spec.n) ? 1.15 : 0.95;
+        m.normalScale.set(ns, ns);
+      }
+    }
+    m.name = spec.n;
+    lib.materials.set(key, m);
+  }
+
+  // Resolve material ID table (including siege embedded PBR materials)
+  const matById: THREE.Material[] = meta.matNames.map((name) => {
+    if (name.startsWith('siege:')) {
+      const sk = name.slice(6);
+      const isIron = /iron|metal/i.test(sk);
+      const cf = meta.siege[sk] || [0.5, 0.5, 0.5];
+      const m = new THREE.MeshStandardMaterial({
+        roughness: isIron ? 0.45 : 0.82,
+        metalness: isIron ? 0.62 : 0.04,
+      });
+      m.color.setRGB(cf[0], cf[1], cf[2]);
+      if (!isIron) m.color.multiplyScalar(1.38);
+      m.name = sk;
+      return m;
+    }
+    return lib.materials.get(name) ?? FALLBACK_MAT;
+  });
+
+  // Decode smooth normal octahedral palette
+  const nPalCount = nPalSl.byteLength / 4;
+  const nPal: Vec3[] = new Array(nPalCount);
+  for (let i = 0; i < nPalCount; i++) {
+    nPal[i] = decodeOct16(nPalDv.getInt16(i * 4, true), nPalDv.getInt16(i * 4 + 2, true));
+  }
+
+  const rMeta = new ByteReader(sl[si++]);
+  const rBits = new ByteReader(sl[si++]);
+  const rAabbMat = new ByteReader(sl[si++]);
+  const rAabbPos = [new ByteReader(sl[si++]), new ByteReader(sl[si++]), new ByteReader(sl[si++])];
+  const rAabbDim = [new ByteReader(sl[si++]), new ByteReader(sl[si++]), new ByteReader(sl[si++])];
+  const rAabbUv = new ByteReader(sl[si++]);
+  const rObbMat = new ByteReader(sl[si++]);
+  const rObbPos = [new ByteReader(sl[si++]), new ByteReader(sl[si++]), new ByteReader(sl[si++])];
+  const rObbE = Array.from({ length: 9 }, () => new ByteReader(sl[si++]));
+  const rObbUv = new ByteReader(sl[si++]);
+  const rPosLo = [new ByteReader(sl[si++]), new ByteReader(sl[si++]), new ByteReader(sl[si++])];
+  const rPosHi = [new ByteReader(sl[si++]), new ByteReader(sl[si++]), new ByteReader(sl[si++])];
+  const rQuad = new ByteReader(sl[si++]);
+  const rTri = new ByteReader(sl[si++]);
+  const rUvMode = new ByteReader(sl[si++]);
+  const rUvOffU = new ByteReader(sl[si++]);
+  const rUvOffV = new ByteReader(sl[si++]);
+  const rExpULo = new ByteReader(sl[si++]);
+  const rExpUHi = new ByteReader(sl[si++]);
+  const rExpVLo = new ByteReader(sl[si++]);
+  const rExpVHi = new ByteReader(sl[si++]);
+  const rNrmIdx = new ByteReader(sl[si++]);
+  const rRun = new ByteReader(sl[si++]);
+  const uSlab = sl[si++];
+
+  const ZERO_UV: Vec2 = [0, 0];
+  const parentSet = new Set(meta.parents);
+  const parentStore = new Map<number, DecodedTri[]>();
+  let bo = 0;
+  const f32 = () => { const v = boundsDv.getFloat32(bo, true); bo += 4; return v; };
+
+  onProgress(0.45, 'بازسازی مدل‌های سه‌بعدی قلعه...');
+  for (let mi = 0; mi < meta.models.length; mi++) {
+    const code = rMeta.uvar();
+    const isSiege = (code & 1) === 1;
+    const baseIdx = (code >>> 1) - 1;
+    const hasDelta = rMeta.uvar();
+    const outTris: DecodedTri[] = [];
+
+    if (baseIdx >= 0) {
+      const pt = parentStore.get(baseIdx)!;
+      let byte = 0;
+      for (let i = 0; i < pt.length; i++) {
+        if ((i & 7) === 0) byte = rBits.byte();
+        if (byte & (1 << (i & 7))) outTris.push(pt[i]);
+      }
+    }
+
+    if (hasDelta) {
+      const minX = f32(), minY = f32(), minZ = f32();
+      const sx = f32(), sy = f32(), sz = f32();
+      const minU = f32(), minV = f32(), su = f32(), sv = f32();
+      const nTup = rMeta.uvar(), nAabb = rMeta.uvar(), nObb = rMeta.uvar(), nPos = rMeta.uvar(), nRun = rMeta.uvar();
+      const dq = (x: number, y: number, z: number): Vec3 => [
+        minX + (x / MAXQ) * sx,
+        minY + (y / MAXQ) * sy,
+        minZ + (z / MAXQ) * sz,
+      ];
+
+      const tups: [number, number, number][] = new Array(nTup);
+      let cu = 0, cv = 0;
+      for (let i = 0; i < nTup; i++) {
+        const md = rUvMode.byte();
+        cu += rUvOffU.zig(); cv += rUvOffV.zig();
+        tups[i] = [md, cu / UV_SCALE, cv / UV_SCALE];
+      }
+
+      const pushBox = (mid: number, cs: Vec3[], fuv: number[]) => {
+        for (let f = 0; f < 6; f++) {
+          const cf = CUBE_FACES[f];
+          const p0 = cs[cf[0]], p1 = cs[cf[1]], p2 = cs[cf[2]], p3 = cs[cf[3]];
+          const fn = faceNormal(p0, p1, p2);
+          const tid = fuv[f];
+          const u0 = tid >= 0 ? evalUv(tups[tid], p0) : ZERO_UV;
+          const u1 = tid >= 0 ? evalUv(tups[tid], p1) : ZERO_UV;
+          const u2 = tid >= 0 ? evalUv(tups[tid], p2) : ZERO_UV;
+          const u3 = tid >= 0 ? evalUv(tups[tid], p3) : ZERO_UV;
+          outTris.push({ mid, p0, p1, p2, n0: fn, n1: fn, n2: fn, u0, u1, u2 });
+          outTris.push({ mid, p0, p1: p2, p2: p3, n0: fn, n1: fn, n2: fn, u0, u1: u2, u2: u3 });
+        }
+      };
+
+      // AABBs
+      let ax = 0, ay = 0, az = 0, pMid = -1, pUv: number[] = [];
+      for (let i = 0; i < nAabb; i++) {
+        const mc = rAabbMat.uvar();
+        const mid = mc === 0 ? pMid : mc - 1; pMid = mid;
+        ax += rAabbPos[0].zig(); ay += rAabbPos[1].zig(); az += rAabbPos[2].zig();
+        const dx = rAabbDim[0].uvar(), dy = rAabbDim[1].uvar(), dz = rAabbDim[2].uvar();
+        pUv = readBoxUv(rAabbUv, pUv);
+        const cs: Vec3[] = [
+          dq(ax, ay, az), dq(ax + dx, ay, az), dq(ax, ay + dy, az), dq(ax + dx, ay + dy, az),
+          dq(ax, ay, az + dz), dq(ax + dx, ay, az + dz), dq(ax, ay + dy, az + dz), dq(ax + dx, ay + dy, az + dz),
+        ];
+        pushBox(mid, cs, pUv);
+      }
+
+      // OBB parallelepipeds
+      let ox = 0, oy = 0, oz = 0;
+      const oe = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+      pMid = -1; pUv = [];
+      for (let i = 0; i < nObb; i++) {
+        const mc = rObbMat.uvar();
+        const mid = mc === 0 ? pMid : mc - 1; pMid = mid;
+        ox += rObbPos[0].zig(); oy += rObbPos[1].zig(); oz += rObbPos[2].zig();
+        for (let k = 0; k < 9; k++) oe[k] += rObbE[k].zig();
+        pUv = readBoxUv(rObbUv, pUv);
+        const cs: Vec3[] = new Array(8);
+        for (let m = 0; m < 8; m++) {
+          cs[m] = dq(
+            ox + (m & 1 ? oe[0] : 0) + (m & 2 ? oe[3] : 0) + (m & 4 ? oe[6] : 0),
+            oy + (m & 1 ? oe[1] : 0) + (m & 2 ? oe[4] : 0) + (m & 4 ? oe[7] : 0),
+            oz + (m & 1 ? oe[2] : 0) + (m & 2 ? oe[5] : 0) + (m & 4 ? oe[8] : 0),
+          );
+        }
+        pushBox(mid, cs, pUv);
+      }
+
+      // Leftover unique 3D positions
+      const pts: Vec3[] = new Array(nPos);
+      let lx = 0, ly = 0, lz = 0;
+      for (let i = 0; i < nPos; i++) {
+        lx = (lx + unzig16(rPosLo[0].byte() | (rPosHi[0].byte() << 8))) & 0xffff;
+        ly = (ly + unzig16(rPosLo[1].byte() | (rPosHi[1].byte() << 8))) & 0xffff;
+        lz = (lz + unzig16(rPosLo[2].byte() | (rPosHi[2].byte() << 8))) & 0xffff;
+        pts[i] = dq(lx, ly, lz);
+      }
+
+      // Leftover quads & triangles
+      for (let r = 0; r < nRun; r++) {
+        const mid = rRun.uvar();
+        const uc = rRun.uvar();
+        const isFlat = (uc & 1) === 1;
+        const uvTid = (uc >>> 1) - 2;
+        const nQ = rRun.uvar(), nT = rRun.uvar();
+        let pa = 0;
+        for (let i = 0; i < nQ; i++) {
+          const a = pa + rQuad.uvar(); pa = a;
+          const b = a + rQuad.zig(), c = b + rQuad.zig(), d = c + rQuad.zig();
+          const p0 = pts[a], p1 = pts[b], p2 = pts[c], p3 = pts[d];
+          const fn1 = faceNormal(p0, p1, p2);
+          const fn2 = faceNormal(p0, p2, p3);
+          const u0 = uvTid >= 0 ? evalUv(tups[uvTid], p0) : ZERO_UV;
+          const u1 = uvTid >= 0 ? evalUv(tups[uvTid], p1) : ZERO_UV;
+          const u2 = uvTid >= 0 ? evalUv(tups[uvTid], p2) : ZERO_UV;
+          const u3 = uvTid >= 0 ? evalUv(tups[uvTid], p3) : ZERO_UV;
+          outTris.push({ mid, p0, p1, p2, n0: fn1, n1: fn1, n2: fn1, u0, u1, u2 });
+          outTris.push({ mid, p0, p1: p2, p2: p3, n0: fn2, n1: fn2, n2: fn2, u0, u1: u2, u2: u3 });
+        }
+        let pt = 0, pu = 0, pv = 0;
+        for (let i = 0; i < nT; i++) {
+          const a = pt + rTri.uvar(); pt = a;
+          const b = a + rTri.zig(), c = b + rTri.zig();
+          const p0 = pts[a], p1 = pts[b], p2 = pts[c];
+          let n0: Vec3, n1: Vec3, n2: Vec3;
+          if (isFlat) { n0 = n1 = n2 = faceNormal(p0, p1, p2); }
+          else { n0 = nPal[rNrmIdx.uvar()]; n1 = nPal[rNrmIdx.uvar()]; n2 = nPal[rNrmIdx.uvar()]; }
+          let u0: Vec2, u1: Vec2, u2: Vec2;
+          if (uvTid === -2) { u0 = u1 = u2 = ZERO_UV; }
+          else if (uvTid >= 0) {
+            const tp = tups[uvTid];
+            u0 = evalUv(tp, p0); u1 = evalUv(tp, p1); u2 = evalUv(tp, p2);
+          } else {
+            const nextUv = (): Vec2 => {
+              pu = (pu + unzig16(rExpULo.byte() | (rExpUHi.byte() << 8))) & 0xffff;
+              pv = (pv + unzig16(rExpVLo.byte() | (rExpVHi.byte() << 8))) & 0xffff;
+              return [minU + (pu / MAXQ) * su, minV + (pv / MAXQ) * sv];
+            };
+            u0 = nextUv(); u1 = nextUv(); u2 = nextUv();
+          }
+          outTris.push({ mid, p0, p1, p2, n0, n1, n2, u0, u1, u2 });
+        }
+      }
+    }
+
+    if (parentSet.has(mi)) parentStore.set(mi, outTris);
+    const name = meta.models[mi];
+    const entry = buildModelEntry(outTris, isSiege, matById, meta.fp[name] || [1, 1]);
+    if (entry) lib.models.set(name, entry);
+    else lib.failed.push(name);
+  }
+  parentStore.clear();
+
+  // Unpack all 16 global-planar quantized units (bit-for-bit identical to LCUN)
+  onProgress(0.9, 'آماده‌سازی پادشاه و شهروندان...');
+  unpackGlobalPlanarUnits(meta.units, uSlab, lib.unitGeo);
+}
+
+// ───────────── global-planar quantized unit decoder (LCUN v2) ─────────────
 export const PART = { torso: 0, armR: 1, armL: 2, legR: 3, legL: 4, horseA: 5, horseB: 6 };
 const SHOULDER = 0.415, HIP = 0.285;
 const KNOWN_BONES = new Set([0, 2, 4, 5, 8, 9, 10, 32, 33, 34, 55, 56, 57, 58, 60, 61, 62, 63]);
 
-function unpackUnits(ab: ArrayBuffer, out: Map<string, THREE.BufferGeometry>) {
-  const dv = new DataView(ab);
-  const u8 = new Uint8Array(ab);
-  const i8 = new Int8Array(ab);
-  const td = new TextDecoder();
-  if (td.decode(u8.subarray(0, 4)) !== 'LCUN') throw new Error('Invalid units.pak header');
-  const count = dv.getUint32(4, true);
-  let off = 8;
+function unpackGlobalPlanarUnits(
+  units: LcmMeta['units'],
+  slab: Uint8Array,
+  out: Map<string, THREE.BufferGeometry>,
+) {
+  let totV = 0, totI = 0;
+  for (const u of units) { totV += u[1]; totI += u[2]; }
+  const i8 = new Int8Array(slab.buffer, slab.byteOffset, slab.byteLength);
   const kCol = new THREE.Color();
 
-  for (let u = 0; u < count; u++) {
-    const nl = dv.getUint16(off, true); off += 2;
-    const name = td.decode(u8.subarray(off, off + nl)); off += nl;
-    const V = dv.getUint32(off, true); off += 4;
-    const I = dv.getUint32(off, true); off += 4;
-    const minX = dv.getFloat32(off, true), minY = dv.getFloat32(off + 4, true), minZ = dv.getFloat32(off + 8, true);
-    const spX = dv.getFloat32(off + 12, true), spY = dv.getFloat32(off + 16, true), spZ = dv.getFloat32(off + 20, true);
-    off += 24;
-
-    const pxHi = off; off += V; const pxLo = off; off += V;
-    const pyHi = off; off += V; const pyLo = off; off += V;
-    const pzHi = off; off += V; const pzLo = off; off += V;
-    const nxOff = off; off += V; const nyOff = off; off += V; const nzOff = off; off += V;
-    const rOff = off; off += V; const gOff = off; off += V; const bOff = off; off += V;
-    const bnOff = off; off += V;
-    const iHi = off; off += I; const iLo = off; off += I;
+  let vCur = 0, iCur = 0;
+  for (const [name, V, I, minX, minY, minZ, spX, spY, spZ] of units) {
+    const pxHi = vCur, pxLo = totV + vCur;
+    const pyHi = 2 * totV + vCur, pyLo = 3 * totV + vCur;
+    const pzHi = 4 * totV + vCur, pzLo = 5 * totV + vCur;
+    const nxOff = 6 * totV + vCur, nyOff = 7 * totV + vCur, nzOff = 8 * totV + vCur;
+    const rOff = 9 * totV + vCur, gOff = 10 * totV + vCur, bOff = 11 * totV + vCur;
+    const bnOff = 12 * totV + vCur;
+    const iHi = 13 * totV + iCur, iLo = 13 * totV + totI + iCur;
 
     const pos = new Float32Array(V * 3);
     const nrm = new Float32Array(V * 3);
@@ -374,9 +669,9 @@ function unpackUnits(ab: ArrayBuffer, out: Map<string, THREE.BufferGeometry>) {
 
     let qx = 0, qy = 0, qz = 0;
     for (let v = 0; v < V; v++) {
-      qx = (qx + ((u8[pxHi + v] << 8) | u8[pxLo + v])) & 0xffff;
-      qy = (qy + ((u8[pyHi + v] << 8) | u8[pyLo + v])) & 0xffff;
-      qz = (qz + ((u8[pzHi + v] << 8) | u8[pzLo + v])) & 0xffff;
+      qx = (qx + ((slab[pxHi + v] << 8) | slab[pxLo + v])) & 0xffff;
+      qy = (qy + ((slab[pyHi + v] << 8) | slab[pyLo + v])) & 0xffff;
+      qz = (qz + ((slab[pzHi + v] << 8) | slab[pzLo + v])) & 0xffff;
       const x = minX + (qx / 65535) * spX;
       const y = minY + (qy / 65535) * spY;
       const z = minZ + (qz / 65535) * spZ;
@@ -386,10 +681,10 @@ function unpackUnits(ab: ArrayBuffer, out: Map<string, THREE.BufferGeometry>) {
       const nl2 = Math.hypot(nx, ny, nz) || 1;
       nrm[v * 3] = nx / nl2; nrm[v * 3 + 1] = ny / nl2; nrm[v * 3 + 2] = nz / nl2;
 
-      kCol.setRGB(u8[rOff + v] / 255, u8[gOff + v] / 255, u8[bOff + v] / 255, THREE.SRGBColorSpace);
+      kCol.setRGB(slab[rOff + v] / 255, slab[gOff + v] / 255, slab[bOff + v] / 255, THREE.SRGBColorSpace);
       col[v * 3] = kCol.r; col[v * 3 + 1] = kCol.g; col[v * 3 + 2] = kCol.b;
 
-      const b = u8[bnOff + v];
+      const b = slab[bnOff + v];
       let p = 0;
       if ((b >= 8 && b <= 10) || (!KNOWN_BONES.has(b) && y > 0.3 && Math.abs(x) > 0.055 && b !== 5)) p = x > 0 ? 1 : 2;
       else if (b >= 32 && b <= 34) p = 2;
@@ -404,7 +699,7 @@ function unpackUnits(ab: ArrayBuffer, out: Map<string, THREE.BufferGeometry>) {
     const idx = new Uint16Array(I);
     let curI = 0;
     for (let i = 0; i < I; i++) {
-      curI = (curI + ((u8[iHi + i] << 8) | u8[iLo + i])) & 0xffff;
+      curI = (curI + ((slab[iHi + i] << 8) | slab[iLo + i])) & 0xffff;
       idx[i] = curI;
     }
 
@@ -418,7 +713,43 @@ function unpackUnits(ab: ArrayBuffer, out: Map<string, THREE.BufferGeometry>) {
     g.computeBoundingSphere();
     g.boundingSphere!.radius = 0.9;
     out.set(name, g);
+    vCur += V; iCur += I;
   }
+}
+
+/** Tiny zero-dependency indexed BufferGeometry merger (replaces three/examples BufferGeometryUtils). */
+function mergeSimpleGeos(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const attrs = ['position', 'normal', 'color', 'aPart', 'aPivot'] as const;
+  let totV = 0, totI = 0;
+  for (const g of parts) {
+    totV += g.getAttribute('position').count;
+    totI += g.index ? g.index.count : g.getAttribute('position').count;
+  }
+  const out = new THREE.BufferGeometry();
+  for (const name of attrs) {
+    const itemSize = parts[0].getAttribute(name).itemSize;
+    const arr = new Float32Array(totV * itemSize);
+    let off = 0;
+    for (const g of parts) {
+      const a = g.getAttribute(name).array as Float32Array;
+      arr.set(a, off);
+      off += a.length;
+    }
+    out.setAttribute(name, new THREE.BufferAttribute(arr, itemSize));
+  }
+  const idx = totV < 65535 ? new Uint16Array(totI) : new Uint32Array(totI);
+  let vOff = 0, iOff = 0;
+  for (const g of parts) {
+    const n = g.getAttribute('position').count;
+    if (g.index) {
+      for (let i = 0; i < g.index.count; i++) idx[iOff++] = g.index.getX(i) + vOff;
+    } else {
+      for (let i = 0; i < n; i++) idx[iOff++] = vOff + i;
+    }
+    vOff += n;
+  }
+  out.setIndex(new THREE.BufferAttribute(idx, 1));
+  return out;
 }
 
 function tagGeo(g: THREE.BufferGeometry, color: number, part: number, pivot: [number, number, number]) {
@@ -503,7 +834,7 @@ function buildHorse(armored: boolean): THREE.BufferGeometry {
     hoof.translate(x, 0.02, z);
     parts.push(tagGeo(hoof, 0x1a120c, p, [x, 0.28, z]));
   }
-  const g = mergeGeometries(parts, false)!;
+  const g = mergeSimpleGeos(parts);
   g.computeBoundingSphere();
   g.boundingSphere!.radius = 0.85;
   return g;
@@ -517,7 +848,7 @@ function buildFallbackBody(): THREE.BufferGeometry {
   const ar = new THREE.BoxGeometry(0.17, 0.035, 0.035); ar.translate(-0.13, 0.41, 0); parts.push(tagGeo(ar, 0xc59a72, 2, [-0.045, SHOULDER, 0]));
   const ll = new THREE.BoxGeometry(0.04, 0.2, 0.04); ll.translate(0.03, 0.15, 0); parts.push(tagGeo(ll, 0x5a4632, 3, [0.03, HIP, 0]));
   const lr = new THREE.BoxGeometry(0.04, 0.2, 0.04); lr.translate(-0.03, 0.15, 0); parts.push(tagGeo(lr, 0x5a4632, 4, [-0.03, HIP, 0]));
-  const g = mergeGeometries(parts, false)!;
+  const g = mergeSimpleGeos(parts);
   g.computeBoundingSphere(); g.boundingSphere!.radius = 0.9;
   return g;
 }
