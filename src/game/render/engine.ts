@@ -1,0 +1,1638 @@
+import * as THREE from 'three';
+import { BUILDINGS, MILL_FRAMES, PITCH_FRAMES, TEAM_COLORS, T, UNITS } from '../data';
+import type { Res } from '../data';
+import { MINIMAP_COLORS, TREE_MODELS } from '../map';
+import type { TodMode } from '../save';
+import type { Building, Sim, SimEvent, Unit } from '../sim';
+import { AssetLib, injectAnim, injectFlagWave } from './assets';
+import type { ModelEntry } from './assets';
+
+export interface Quality { shadow: number; pixel: number; maxDist: number; aa: boolean; shadows: boolean; lights: number }
+export const QUALITY: Record<string, Quality> = {
+  low: { shadow: 1024, pixel: 1, maxDist: 66, aa: false, shadows: false, lights: 0 },
+  medium: { shadow: 2048, pixel: 1.4, maxDist: 98, aa: true, shadows: true, lights: 2 },
+  high: { shadow: 4096, pixel: 2, maxDist: 138, aa: true, shadows: true, lights: 4 },
+};
+
+// ───────────────────────── instanced batch with per-instance LOD + frustum culling ─────────────────────────
+interface Item { model: string; m: THREE.Matrix4; c: THREE.Color; r: number; x: number; y: number; z: number }
+interface Slot { mesh: THREE.InstancedMesh; cap: number; n: number }
+class Batch {
+  group = new THREE.Group();
+  slots = new Map<string, Slot>();
+  items: Item[] = [];
+  constructor(private resolve: (n: string) => ModelEntry, private shadow: boolean) { this.group.frustumCulled = false; }
+  setShadow(on: boolean) {
+    this.shadow = on;
+    for (const s of this.slots.values()) s.mesh.castShadow = on;
+  }
+  private slot(key: string, e: ModelEntry, lod: boolean, need: number): Slot {
+    let s = this.slots.get(key);
+    if (s && need <= s.cap) return s;
+    const cap = Math.max(32, need * 2);
+    const mesh = new THREE.InstancedMesh(lod && e.lod1 ? e.lod1 : e.geo, e.mats.length > 1 ? e.mats : e.mats[0], cap);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3);
+    mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    mesh.frustumCulled = false;
+    mesh.castShadow = this.shadow;
+    mesh.receiveShadow = true;
+    if (s) { this.group.remove(s.mesh); s.mesh.dispose(); }
+    this.group.add(mesh);
+    s = { mesh, cap, n: 0 };
+    this.slots.set(key, s);
+    return s;
+  }
+  refresh(fr: THREE.Frustum, cam: THREE.Vector3, maxDist: number, lodDist: number) {
+    const counts = new Map<string, number>(), md2 = maxDist * maxDist, ld2 = lodDist * lodDist, sph = new THREE.Sphere();
+    const pass: { it: Item; key: string }[] = [];
+    for (const it of this.items) {
+      const dx = it.x - cam.x, dz = it.z - cam.z, d2 = dx * dx + dz * dz;
+      if (d2 > md2) continue;
+      sph.center.set(it.x, it.y, it.z); sph.radius = it.r;
+      if (!fr.intersectsSphere(sph)) continue;
+      const e = this.resolve(it.model), lod = !!e.lod1 && d2 > ld2, key = it.model + (lod ? '|1' : '');
+      counts.set(key, (counts.get(key) || 0) + 1);
+      pass.push({ it, key });
+    }
+    for (const [k, s] of this.slots) { s.n = 0; if (!counts.has(k)) { s.mesh.count = 0; s.mesh.visible = false; } }
+    for (const [k, n] of counts) { const name = k.split('|')[0]; this.slot(k, this.resolve(name), k.endsWith('|1'), n); }
+    for (const p of pass) {
+      const s = this.slots.get(p.key)!;
+      s.mesh.setMatrixAt(s.n, p.it.m);
+      s.mesh.setColorAt(s.n, p.it.c);
+      s.n++;
+    }
+    for (const s of this.slots.values()) {
+      s.mesh.count = s.n;
+      s.mesh.instanceMatrix.needsUpdate = true;
+      if (s.mesh.instanceColor) s.mesh.instanceColor.needsUpdate = true;
+      s.mesh.visible = s.n > 0;
+    }
+  }
+  dispose() {
+    for (const s of this.slots.values()) s.mesh.dispose();
+    this.slots.clear();
+    this.group.clear();
+  }
+}
+
+// ───────────────────────── pooled soft billboard particles ─────────────────────────
+class Particles {
+  max = 640;
+  pos = new Float32Array(this.max * 3);
+  col = new Float32Array(this.max * 4);
+  size = new Float32Array(this.max);
+  vel = new Float32Array(this.max * 3);
+  life = new Float32Array(this.max);
+  maxLife = new Float32Array(this.max);
+  grow = new Float32Array(this.max);
+  base = new Float32Array(this.max);
+  next = 0; points: THREE.Points; mat: THREE.ShaderMaterial;
+
+  constructor() {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aColor', new THREE.BufferAttribute(this.col, 4).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aSize', new THREE.BufferAttribute(this.size, 1).setUsage(THREE.DynamicDrawUsage));
+    this.mat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, uniforms: { scale: { value: 1 } },
+      vertexShader: `
+        attribute float aSize; attribute vec4 aColor; varying vec4 vC; uniform float scale;
+        void main(){
+          vC = aColor;
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = clamp(aSize * scale / max(0.5, -mv.z), 0.0, 120.0);
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: `
+        varying vec4 vC;
+        void main(){
+          float d = length(gl_PointCoord - 0.5);
+          float a = smoothstep(0.5, 0.08, d);
+          if(a < 0.01) discard;
+          gl_FragColor = vec4(vC.rgb, vC.a * a);
+        }`,
+    });
+    this.points = new THREE.Points(g, this.mat);
+    this.points.frustumCulled = false;
+    this.points.renderOrder = 6;
+    for (let i = 0; i < this.max; i++) this.pos[i * 3 + 1] = -999;
+  }
+  emit(x: number, y: number, z: number, vx: number, vy: number, vz: number, life: number, size: number, grow: number, r: number, g: number, b: number, a: number) {
+    const i = this.next; this.next = (this.next + 1) % this.max;
+    this.pos.set([x, y, z], i * 3); this.vel.set([vx, vy, vz], i * 3);
+    this.life[i] = life; this.maxLife[i] = life; this.base[i] = size; this.grow[i] = grow;
+    this.col.set([r, g, b, a], i * 4);
+  }
+  update(dt: number) {
+    for (let i = 0; i < this.max; i++) {
+      if (this.life[i] <= 0) { this.size[i] = 0; continue; }
+      this.life[i] -= dt;
+      const k = 1 - Math.max(0, this.life[i]) / this.maxLife[i];
+      this.pos[i * 3] += this.vel[i * 3] * dt;
+      this.pos[i * 3 + 1] += this.vel[i * 3 + 1] * dt;
+      this.pos[i * 3 + 2] += this.vel[i * 3 + 2] * dt;
+      this.size[i] = this.base[i] * (1 + this.grow[i] * k);
+      this.col[i * 4 + 3] *= Math.max(0, 1 - (dt * 1.45) / Math.max(0.25, this.maxLife[i]));
+      if (this.life[i] <= 0) this.pos[i * 3 + 1] = -999;
+    }
+    const g = this.points.geometry;
+    (g.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    (g.attributes.aColor as THREE.BufferAttribute).needsUpdate = true;
+    (g.attributes.aSize as THREE.BufferAttribute).needsUpdate = true;
+  }
+}
+
+interface FloatText { x: number; y: number; z: number; text: string; color: string; t: number; max: number }
+interface CmdPing { x: number; z: number; color: string; t: number; max: number }
+interface MapPing { x: number; z: number; t: number; max: number }
+interface Bird { cx: number; cz: number; r: number; y: number; a: number; sp: number }
+
+const SIEGE_NAMES = ['ram', 'catapult', 'ballista', 'siege_tower'];
+const STOCK_PILE_ORDER: { res: Res; prefix: string; step: number }[] = [
+  { res: 'wood', prefix: 'pile_wood', step: 35 },
+  { res: 'stone', prefix: 'pile_stone', step: 28 },
+  { res: 'iron', prefix: 'pile_iron', step: 16 },
+  { res: 'wheat', prefix: 'pile_wheat', step: 18 },
+  { res: 'flour', prefix: 'pile_flour', step: 16 },
+  { res: 'pigs', prefix: 'pile_pigs', step: 10 },
+  { res: 'hops', prefix: 'pile_hops', step: 14 },
+  { res: 'ale', prefix: 'pile_ale', step: 12 },
+];
+const FOOD_BIN_ORDER: { res: Res; prefix: string; step: number }[] = [
+  { res: 'bread', prefix: 'bin_bread', step: 22 },
+  { res: 'apples', prefix: 'bin_apples', step: 18 },
+  { res: 'cheese', prefix: 'bin_cheese', step: 12 },
+  { res: 'meat', prefix: 'bin_meat', step: 14 },
+];
+
+const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _p = new THREE.Vector3();
+const _s = new THREE.Vector3(), _c = new THREE.Color(), _v = new THREE.Vector3();
+const _up = new THREE.Vector3(0, 1, 0), _tmp = new THREE.Color();
+
+export class Engine {
+  renderer: THREE.WebGLRenderer;
+  scene = new THREE.Scene();
+  camera = new THREE.PerspectiveCamera(35, 1, 0.4, 480);
+
+  // 3-point Stronghold Crusader 2 warm desert lighting
+  sun = new THREE.DirectionalLight(0xfff1d2, 3.6);
+  hemi = new THREE.HemisphereLight(0xbcdfff, 0xd4a46a, 1.35);
+  bounce = new THREE.DirectionalLight(0xe0ad6c, 1.05);
+  fireLights: THREE.PointLight[] = [];
+
+  // Procedural sky dome
+  skyMesh!: THREE.Mesh;
+  skyUniforms = {
+    uTop: { value: new THREE.Color(0x3a79be) },
+    uMid: { value: new THREE.Color(0xb6d2e8) },
+    uHorizon: { value: new THREE.Color(0xe8d5b3) },
+    uSunDir: { value: new THREE.Vector3(0.5, 0.6, -0.4) },
+    uSunCol: { value: new THREE.Color(0xfff5d4) },
+    uNight: { value: 0 },
+  };
+  uFlagTime = { value: 0 };
+  uWaterTime = { value: 0 };
+  uBuildGrid = { value: 0 };
+
+  sim!: Sim; lib: AssetLib; q: Quality;
+  canvas: HTMLCanvasElement; overlay: HTMLCanvasElement; octx: CanvasRenderingContext2D;
+  tx = 0; tz = 0; az = 0.78; pit = 0.86; dist = 25;
+  ttx = 0; ttz = 0; taz = 0.78; tdist = 25; tpit = 0.86;
+  previewMode = false;
+  todMode: TodMode = 'day';
+  showFloats = true;
+
+  terrain!: THREE.Mesh; water!: THREE.Mesh; waterMat!: THREE.MeshStandardMaterial;
+  terrainGeo!: THREE.BufferGeometry; ring!: THREE.LineLoop; floor!: THREE.Mesh;
+  bBatch!: Batch; eBatch!: Batch; flagEntry!: ModelEntry;
+  unitMeshes = new Map<string, THREE.InstancedMesh>();
+  unitCap = new Map<string, number>();
+  horseMesh!: THREE.InstancedMesh;
+  warhorseMesh!: THREE.InstancedMesh;
+  siegeMeshes = new Map<string, THREE.InstancedMesh>();
+  teamDots!: THREE.InstancedMesh;
+  rings!: THREE.InstancedMesh;
+  arrows!: THREE.InstancedMesh;
+  fireArrows!: THREE.InstancedMesh;
+  bolts!: THREE.InstancedMesh;
+  stones!: THREE.InstancedMesh;
+  firePots!: THREE.InstancedMesh;
+  birdMesh!: THREE.InstancedMesh;
+  birds: Bird[] = [];
+  particles = new Particles();
+
+  ghosts: THREE.Mesh[] = [];
+  ghostMats = new Map<string, { good: THREE.Material[]; bad: THREE.Material[] }>();
+  ghostTip: { x: number; z: number; text: string; ok: boolean } | null = null;
+  selBox!: THREE.LineSegments; selBoxGeo!: THREE.BufferGeometry;
+
+  fr = new THREE.Frustum(); pv = new THREE.Matrix4();
+  seenB = -1; seenT = -1; seenM = -1; itemT = 0; time = 0;
+  selected = new Set<number>(); selBuilding = 0;
+  burnT = 0; smokeT = 0; dustT = 0; trailT = 0;
+  minimapBase: HTMLCanvasElement | null = null; minimapV = -1;
+  unsub: (() => void) | null = null;
+  animMat!: THREE.MeshStandardMaterial; depthMat!: THREE.MeshDepthMaterial;
+  w = 1; h = 1; dpr = 1;
+
+  floats: FloatText[] = [];
+  cmdPings: CmdPing[] = [];
+  mapPings: MapPing[] = [];
+
+  constructor(canvas: HTMLCanvasElement, overlay: HTMLCanvasElement, lib: AssetLib, q: Quality) {
+    this.canvas = canvas; this.overlay = overlay;
+    this.octx = overlay.getContext('2d')!;
+    this.lib = lib; this.q = q;
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: q.aa, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, q.pixel));
+    this.renderer.shadowMap.enabled = q.shadows;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.06;
+
+    this.scene.add(this.sun, this.sun.target, this.hemi, this.bounce, this.bounce.target);
+    this.sun.castShadow = q.shadows;
+    this.sun.shadow.mapSize.set(q.shadow, q.shadow);
+    this.sun.shadow.bias = -0.0005;
+    this.sun.shadow.normalBias = 0.035;
+    this.sun.shadow.radius = 2;
+
+    for (let i = 0; i < 4; i++) {
+      const pl = new THREE.PointLight(0xff8c2b, 0, 12, 1.8);
+      pl.visible = false;
+      this.scene.add(pl);
+      this.fireLights.push(pl);
+    }
+
+    this.scene.fog = new THREE.Fog(0xe4d2b1, 72, 260);
+    this.scene.background = new THREE.Color(0xe4d2b1);
+
+    this.buildSky();
+    this.animMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.78, metalness: 0.08 });
+    injectAnim(this.animMat);
+    this.depthMat = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+    injectAnim(this.depthMat, true);
+
+    this.scene.add(this.particles.points);
+    this.buildFlag();
+    this.buildProjectiles();
+    this.buildBirds();
+  }
+
+  applyQuality(q: Quality) {
+    this.q = q;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, q.pixel));
+    this.renderer.shadowMap.enabled = q.shadows;
+    this.sun.castShadow = q.shadows;
+    if (this.sun.shadow.mapSize.x !== q.shadow) {
+      this.sun.shadow.mapSize.set(q.shadow, q.shadow);
+      this.sun.shadow.map?.dispose();
+      this.sun.shadow.map = null;
+    }
+    this.bBatch?.setShadow(q.shadows);
+    this.eBatch?.setShadow(q.shadows);
+    for (const m of this.unitMeshes.values()) m.castShadow = q.shadows;
+    if (this.horseMesh) this.horseMesh.castShadow = q.shadows;
+    if (this.warhorseMesh) this.warhorseMesh.castShadow = q.shadows;
+    for (const m of this.siegeMeshes.values()) m.castShadow = q.shadows;
+    for (let i = q.lights; i < this.fireLights.length; i++) this.fireLights[i].visible = false;
+    this.renderer.shadowMap.needsUpdate = true;
+    this.resize(this.w, this.h);
+  }
+
+  buildSky() {
+    const geo = new THREE.SphereGeometry(360, 24, 16);
+    const mat = new THREE.ShaderMaterial({
+      side: THREE.BackSide, depthWrite: false, fog: false,
+      uniforms: this.skyUniforms,
+      vertexShader: `
+        varying vec3 vDir;
+        void main(){
+          vDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }`,
+      fragmentShader: `
+        uniform vec3 uTop, uMid, uHorizon, uSunDir, uSunCol;
+        uniform float uNight;
+        varying vec3 vDir;
+        float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+        void main(){
+          vec3 d = normalize(vDir);
+          float h = clamp(d.y, 0.0, 1.0);
+          vec3 col = mix(uHorizon, uMid, smoothstep(0.0, 0.28, h));
+          col = mix(col, uTop, smoothstep(0.22, 0.88, h));
+          float sunDot = max(dot(d, normalize(uSunDir)), 0.0);
+          col += uSunCol * (pow(sunDot, 220.0) * 1.4 + pow(sunDot, 14.0) * 0.28);
+          // Warm horizon desert haze band
+          float band = exp(-abs(d.y) * 11.0);
+          col = mix(col, uHorizon, band * 0.55);
+          // Subtle twinkling stars at night
+          if (uNight > 0.05 && d.y > 0.08) {
+            vec2 g = floor(d.xz / (d.y + 0.15) * 90.0);
+            float st = step(0.992, hash(g));
+            col += vec3(0.85, 0.9, 1.0) * st * uNight * smoothstep(0.08, 0.3, d.y);
+          }
+          gl_FragColor = vec4(col, 1.0);
+        }`,
+    });
+    this.skyMesh = new THREE.Mesh(geo, mat);
+    this.skyMesh.frustumCulled = false;
+    this.scene.add(this.skyMesh);
+  }
+
+  buildFlag() {
+    const pole = new THREE.CylinderGeometry(0.015, 0.018, 0.92, 6); pole.translate(0, 0.46, 0);
+    const finial = new THREE.SphereGeometry(0.032, 6, 5); finial.translate(0, 0.93, 0);
+    const cloth = new THREE.PlaneGeometry(0.42, 0.24, 6, 2); cloth.translate(0.21, 0.76, 0);
+    for (const g of [pole, finial, cloth]) {
+      const n = g.getAttribute('position').count;
+      const c = new Float32Array(n * 3);
+      for (let i = 0; i < n; i++) {
+        if (g === finial) { c[i * 3] = 0.95; c[i * 3 + 1] = 0.78; c[i * 3 + 2] = 0.3; }
+        else if (g === pole) { c[i * 3] = 0.24; c[i * 3 + 1] = 0.17; c[i * 3 + 2] = 0.11; }
+        else { c[i * 3] = 1; c[i * 3 + 1] = 1; c[i * 3 + 2] = 1; }
+      }
+      g.setAttribute('color', new THREE.BufferAttribute(c, 3));
+      g.deleteAttribute('uv');
+    }
+    const merged = mergeMany([pole, finial, cloth]);
+    merged.computeBoundingSphere();
+    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.72, side: THREE.DoubleSide });
+    injectFlagWave(mat, this.uFlagTime);
+    this.flagEntry = { geo: merged, mats: [mat], h: 0.95, fp: [1, 1], radius: 1.1 };
+  }
+
+  buildProjectiles() {
+    const ag = new THREE.CylinderGeometry(0.013, 0.013, 0.44, 4); ag.rotateX(Math.PI / 2);
+    this.arrows = new THREE.InstancedMesh(ag, new THREE.MeshStandardMaterial({ color: 0x3b2a1a }), 200);
+    this.arrows.count = 0; this.arrows.frustumCulled = false;
+
+    const fg = new THREE.CylinderGeometry(0.018, 0.014, 0.48, 4); fg.rotateX(Math.PI / 2);
+    this.fireArrows = new THREE.InstancedMesh(fg, new THREE.MeshStandardMaterial({ color: 0x221100, emissive: 0xff6a00, emissiveIntensity: 2.5 }), 120);
+    this.fireArrows.count = 0; this.fireArrows.frustumCulled = false;
+
+    const bg = new THREE.CylinderGeometry(0.026, 0.018, 0.68, 5); bg.rotateX(Math.PI / 2);
+    this.bolts = new THREE.InstancedMesh(bg, new THREE.MeshStandardMaterial({ color: 0x454e59, metalness: 0.65, roughness: 0.35 }), 64);
+    this.bolts.count = 0; this.bolts.frustumCulled = false;
+
+    this.stones = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.14, 1), new THREE.MeshStandardMaterial({ color: 0x7b7266, roughness: 0.96 }), 40);
+    this.stones.count = 0; this.stones.frustumCulled = false; this.stones.castShadow = true;
+
+    this.firePots = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.11, 0), new THREE.MeshStandardMaterial({ color: 0x3b1800, emissive: 0xff5a00, emissiveIntensity: 3.0 }), 48);
+    this.firePots.count = 0; this.firePots.frustumCulled = false;
+
+    // Subtle ground faction ring beneath soldiers for effortless RTS readability
+    const dotGeo = new THREE.RingGeometry(0.12, 0.165, 12).rotateX(-Math.PI / 2);
+    this.teamDots = new THREE.InstancedMesh(dotGeo, new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.42, depthWrite: false }), 700);
+    this.teamDots.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(700 * 3), 3);
+    this.teamDots.count = 0; this.teamDots.frustumCulled = false; this.teamDots.renderOrder = 3;
+
+    this.rings = new THREE.InstancedMesh(
+      new THREE.RingGeometry(0.2, 0.28, 20).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0x57f292, transparent: true, opacity: 0.92, depthWrite: false }),
+      500,
+    );
+    this.rings.count = 0; this.rings.frustumCulled = false; this.rings.renderOrder = 5;
+
+    this.selBoxGeo = new THREE.BufferGeometry();
+    this.selBoxGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(24 * 3), 3));
+    this.selBox = new THREE.LineSegments(this.selBoxGeo, new THREE.LineBasicMaterial({ color: 0xffe08a }));
+    this.selBox.visible = false; this.selBox.frustumCulled = false;
+
+    this.scene.add(this.arrows, this.fireArrows, this.bolts, this.stones, this.firePots, this.teamDots, this.rings, this.selBox);
+  }
+
+  buildBirds() {
+    // Simple crisp V-wing desert falcon silhouettes circling above oases
+    const wingL = new THREE.PlaneGeometry(0.38, 0.14);
+    wingL.rotateX(-Math.PI / 2); wingL.rotateZ(0.22); wingL.translate(-0.18, 0.04, 0);
+    const wingR = new THREE.PlaneGeometry(0.38, 0.14);
+    wingR.rotateX(-Math.PI / 2); wingR.rotateZ(-0.22); wingR.translate(0.18, 0.04, 0);
+    const geo = mergeMany([wingL, wingR]);
+    this.birdMesh = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial({ color: 0x2d2016, side: THREE.DoubleSide }), 16);
+    this.birdMesh.frustumCulled = false;
+    this.birdMesh.count = 0;
+    this.scene.add(this.birdMesh);
+  }
+
+  // ───────────────────────── world binding ─────────────────────────
+  setSim(sim: Sim, preview = false) {
+    this.unsub?.();
+    this.sim = sim;
+    this.previewMode = preview;
+    this.floats.length = 0;
+    this.cmdPings.length = 0;
+    this.mapPings.length = 0;
+    const N = sim.N;
+
+    for (const o of [
+      this.terrain, this.water, this.floor, this.bBatch?.group, this.eBatch?.group,
+      this.ring, ...this.unitMeshes.values(), this.horseMesh, this.warhorseMesh, ...this.siegeMeshes.values(),
+    ]) if (o) this.scene.remove(o);
+    this.bBatch?.dispose(); this.eBatch?.dispose();
+    this.unitMeshes.clear(); this.siegeMeshes.clear();
+
+    this.buildTerrain();
+    this.buildWater(N);
+
+    // Seamless warm desert floor extending to horizon fog
+    this.floor = new THREE.Mesh(
+      new THREE.PlaneGeometry(1100, 1100).rotateX(-Math.PI / 2).translate(N / 2, -0.82, N / 2),
+      new THREE.MeshStandardMaterial({ color: 0xcab07d, roughness: 0.98 }),
+    );
+    this.floor.receiveShadow = false;
+    this.scene.add(this.floor);
+
+    this.bBatch = new Batch((n) => (n === 'flag' ? this.flagEntry : this.lib.get(n)), this.q.shadows);
+    this.eBatch = new Batch((n) => this.lib.get(n), this.q.shadows);
+    this.scene.add(this.bBatch.group, this.eBatch.group);
+
+    // Instanced animated unit bodies
+    const mk = (geo: THREE.BufferGeometry, cap: number) => {
+      const g = geo.clone();
+      g.setAttribute('aAnim', new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4).setUsage(THREE.DynamicDrawUsage));
+      const m = new THREE.InstancedMesh(g, this.animMat, cap);
+      m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      m.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3);
+      m.instanceColor.setUsage(THREE.DynamicDrawUsage);
+      m.customDepthMaterial = this.depthMat;
+      m.castShadow = this.q.shadows; m.receiveShadow = true; m.frustumCulled = false; m.count = 0;
+      this.scene.add(m);
+      return m;
+    };
+    for (const [name, geo] of this.lib.unitGeo) {
+      const cap = name === 'peasant' ? 700 : 280;
+      this.unitMeshes.set(name, mk(geo, cap));
+      this.unitCap.set(name, cap);
+    }
+    this.horseMesh = mk(this.lib.horse, 180);
+    this.warhorseMesh = mk(this.lib.warhorse, 140);
+
+    for (const n of SIEGE_NAMES) {
+      const e = this.lib.get(n);
+      const m = new THREE.InstancedMesh(e.geo, e.mats.length > 1 ? e.mats : e.mats[0], 48);
+      m.castShadow = this.q.shadows; m.receiveShadow = true; m.frustumCulled = false; m.count = 0;
+      m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      this.scene.add(m);
+      this.siegeMeshes.set(n, m);
+    }
+
+    // Spawn circling desert birds above oases
+    this.birds = [];
+    for (let i = 0; i < Math.min(12, sim.map.oases.length * 2); i++) {
+      const o = sim.map.oases[i % sim.map.oases.length];
+      this.birds.push({
+        cx: o.x, cz: o.z,
+        r: 5 + (i % 4) * 3.5,
+        y: 8.5 + (i % 3) * 2.4,
+        a: i * 1.7,
+        sp: (i % 2 === 0 ? 1 : -1) * (0.24 + (i % 3) * 0.06),
+      });
+    }
+
+    this.unsub = sim.on((e) => this.onEvent(e));
+    this.seenB = this.seenT = this.seenM = -1;
+    const k = sim.map.starts[0];
+    this.ttx = this.tx = k.x;
+    this.ttz = this.tz = k.z + 2;
+    this.tdist = this.dist = preview ? 23 : 26;
+    this.tpit = this.pit = preview ? 0.68 : 0.86;
+
+    // Territory boundary ring (automatically shown while placing buildings!)
+    const pts: THREE.Vector3[] = [];
+    for (let i = 0; i < 128; i++) pts.push(new THREE.Vector3(Math.cos((i / 128) * 6.28318), 0, Math.sin((i / 128) * 6.28318)));
+    this.ring = new THREE.LineLoop(
+      new THREE.BufferGeometry().setFromPoints(pts),
+      new THREE.LineBasicMaterial({ color: 0xf7d07a, transparent: true, opacity: 0.55 }),
+    );
+    this.ring.visible = false;
+    this.scene.add(this.ring);
+  }
+
+  buildWater(N: number) {
+    const wc = this.lib.waterCol;
+    const wn = this.lib.waterNrm;
+    wc.repeat.set(N / 5, N / 5);
+    wn.repeat.set(N / 4, N / 4);
+    this.waterMat = new THREE.MeshStandardMaterial({
+      color: 0x2987ad,
+      map: wc,
+      normalMap: wn,
+      normalScale: new THREE.Vector2(0.7, 0.7),
+      transparent: true,
+      opacity: 0.86,
+      roughness: 0.14,
+      metalness: 0.22,
+    });
+    this.water = new THREE.Mesh(
+      new THREE.PlaneGeometry(N, N).rotateX(-Math.PI / 2).translate(N / 2, -0.14, N / 2),
+      this.waterMat,
+    );
+    this.water.receiveShadow = true;
+    this.scene.add(this.water);
+  }
+
+  buildTerrain() {
+    const sim = this.sim, N = sim.N, W = N + 1;
+    if (this.terrain) this.terrain.geometry.dispose();
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(W * W * 3), 3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aW0', new THREE.BufferAttribute(new Float32Array(W * W * 4), 4));
+    g.setAttribute('aW1', new THREE.BufferAttribute(new Float32Array(W * W * 4), 4));
+    const idx = new Uint32Array(N * N * 6);
+    let k = 0;
+    for (let z = 0; z < N; z++) for (let x = 0; x < N; x++) {
+      const i = z * W + x;
+      idx.set([i, i + W, i + 1, i + 1, i + W, i + W + 1], k);
+      k += 6;
+    }
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    this.terrainGeo = g;
+    this.updateTerrain();
+
+    const mat = new THREE.MeshStandardMaterial({ roughness: 0.94, metalness: 0 });
+    const tex = this.lib.terrainTex;
+    const nrm = this.lib.terrainNrm;
+
+    mat.onBeforeCompile = (sh) => {
+      // 7 colour + 4 normal = 11 samplers (+ 1 shadowMap = 12, safely under WebGL2 minimum of 16)
+      sh.uniforms.tSand = { value: tex[0] };
+      sh.uniforms.tScrub = { value: tex[1] };
+      sh.uniforms.tGrass = { value: tex[2] };
+      sh.uniforms.tFert = { value: tex[3] };
+      sh.uniforms.tRock = { value: tex[4] };
+      sh.uniforms.tCliff = { value: tex[5] };
+      sh.uniforms.tIron = { value: tex[7] };
+      sh.uniforms.tSandN = { value: nrm.sand };
+      sh.uniforms.tGrassN = { value: nrm.grass };
+      sh.uniforms.tRockN = { value: nrm.rock };
+      sh.uniforms.tCliffN = { value: nrm.cliff };
+      sh.uniforms.uBuildGrid = this.uBuildGrid;
+
+      sh.vertexShader = `
+        attribute vec4 aW0; attribute vec4 aW1;
+        varying vec4 vW0; varying vec4 vW1;
+        varying vec3 vWPos; varying vec3 vWNrm;
+      ` + sh.vertexShader.replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\nvW0 = aW0; vW1 = aW1; vWPos = position; vWNrm = normal;',
+      );
+
+      sh.fragmentShader = `
+        uniform sampler2D tSand, tScrub, tGrass, tFert, tRock, tCliff, tIron;
+        uniform sampler2D tSandN, tGrassN, tRockN, tCliffN;
+        uniform float uBuildGrid;
+        varying vec4 vW0; varying vec4 vW1;
+        varying vec3 vWPos; varying vec3 vWNrm;
+      ` + sh.fragmentShader
+        .replace(
+          '#include <map_fragment>',
+          `
+          vec2 wp = vWPos.xz;
+          vec2 uv1 = wp * 0.25;
+          // Rotated secondary UV destroys periodic wallpaper repetition on vast dunes
+          vec2 uvR = vec2(wp.x * 0.145 - wp.y * 0.105, wp.x * 0.105 + wp.y * 0.145) + vec2(0.41, 0.23);
+          vec2 uvMacro = wp * 0.048 + vec2(0.17, 0.63);
+
+          vec3 cSand = mix(texture2D(tSand, uv1).rgb, texture2D(tSand, uvR).rgb, 0.42);
+          vec3 cScrub = mix(texture2D(tScrub, uv1).rgb, texture2D(tScrub, uvR).rgb, 0.35);
+          vec3 cGrass = mix(texture2D(tGrass, uv1).rgb, texture2D(tGrass, uvR).rgb, 0.35);
+          vec3 cFert = mix(texture2D(tFert, uv1).rgb, texture2D(tFert, uvR).rgb, 0.3);
+          vec3 cRock = texture2D(tRock, uv1 * 0.95).rgb;
+          vec3 cCliff = texture2D(tCliff, uv1 * 0.78).rgb;
+          vec3 cIron = texture2D(tIron, uv1 * 0.95).rgb;
+
+          vec3 col = cSand * vW0.x + cScrub * vW0.y + cGrass * vW0.z + cFert * vW0.w
+                   + cRock * vW1.x + cCliff * vW1.y + cIron * vW1.z;
+
+          // Expose rocky stratification on steep natural slopes
+          float slope = 1.0 - clamp(normalize(vWNrm).y, 0.0, 1.0);
+          col = mix(col, cCliff * 0.96, smoothstep(0.16, 0.42, slope) * 0.72);
+
+          // Caravan desert road sandy compacted track (stored in vW1.w)
+          float road = clamp(vW1.w, 0.0, 1.0);
+          vec3 roadCol = mix(cSand * vec3(0.87, 0.79, 0.68), vec3(0.56, 0.44, 0.29), 0.38);
+          col = mix(col, roadCol, road * 0.74);
+
+          // Wet-sand shoreline ring around oasis water basins
+          float wet = 1.0 - smoothstep(-0.22, 0.22, vWPos.y);
+          col *= mix(1.0, 0.62, wet);
+
+          // Macro desert brightness & warm dune color variation
+          float macro = 0.86 + 0.28 * texture2D(tSand, uvMacro).g;
+          col *= macro * 1.04;
+
+          // Subtle crisp tile grid while in build placement mode
+          if (uBuildGrid > 0.01) {
+            vec2 gf = abs(fract(wp - 0.5) - 0.5) / max(vec2(0.001), fwidth(wp));
+            float line = 1.0 - min(min(gf.x, gf.y), 1.0);
+            col = mix(col, col + vec3(0.18, 0.15, 0.08), line * 0.32 * uBuildGrid);
+          }
+
+          diffuseColor.rgb *= col;
+          `,
+        )
+        .replace(
+          '#include <normal_fragment_maps>',
+          `
+          #include <normal_fragment_maps>
+          {
+            vec2 nuv = vWPos.xz * 0.25;
+            vec3 nSand = texture2D(tSandN, nuv).xyz * 2.0 - 1.0;
+            vec3 nGrass = texture2D(tGrassN, nuv).xyz * 2.0 - 1.0;
+            vec3 nRock = texture2D(tRockN, nuv * 0.95).xyz * 2.0 - 1.0;
+            vec3 nCliff = texture2D(tCliffN, nuv * 0.78).xyz * 2.0 - 1.0;
+            float wS = vW0.x + vW0.y;
+            float wG = vW0.z + vW0.w;
+            float wR = vW1.x + vW1.z;
+            float wC = vW1.y;
+            vec3 tn = nSand * wS + nGrass * wG + nRock * wR + nCliff * wC;
+            float nStr = mix(0.68, 0.25, clamp(vW1.w, 0.0, 1.0));
+            vec3 wN = normalize(vWNrm);
+            vec3 wT = normalize(vec3(1.0, 0.0, 0.0) - wN * wN.x);
+            vec3 wB = normalize(cross(wN, wT));
+            vec3 pertW = normalize(wT * (tn.x * nStr) + wB * (tn.y * nStr) + wN * max(0.35, tn.z));
+            normal = normalize(mat3(viewMatrix) * pertW);
+          }
+          `,
+        );
+    };
+    mat.customProgramCacheKey = () => 'crusader_terrain_pbr_v2';
+    this.terrain = new THREE.Mesh(g, mat);
+    this.terrain.receiveShadow = true;
+    this.terrain.frustumCulled = false;
+    this.scene.add(this.terrain);
+  }
+
+  updateTerrain() {
+    const sim = this.sim, m = sim.map, N = sim.N, W = N + 1, g = this.terrainGeo;
+    const pos = g.getAttribute('position') as THREE.BufferAttribute;
+    const w0 = g.getAttribute('aW0') as THREE.BufferAttribute;
+    const w1 = g.getAttribute('aW1') as THREE.BufferAttribute;
+    for (let z = 0; z <= N; z++) for (let x = 0; x <= N; x++) {
+      const i = z * W + x;
+      pos.setXYZ(i, x, m.h[i], z);
+      const w = [0, 0, 0, 0, 0, 0, 0, 0];
+      let n = 0, rd = 0;
+      for (let dz = -1; dz <= 0; dz++) for (let dx = -1; dx <= 0; dx++) {
+        const tx = x + dx, tz = z + dz;
+        if (!m.inb(tx, tz)) continue;
+        const ti = tz * N + tx;
+        let t = m.t[ti]; if (t === T.Water) t = T.Sand;
+        w[t]++; rd += m.road[ti] / 255; n++;
+      }
+      const inv = 1 / Math.max(1, n);
+      w0.setXYZW(i, w[0] * inv, w[1] * inv, w[2] * inv, w[3] * inv);
+      w1.setXYZW(i, w[4] * inv, w[5] * inv, w[7] * inv, rd * inv);
+    }
+    pos.needsUpdate = w0.needsUpdate = w1.needsUpdate = true;
+    g.computeVertexNormals();
+    g.computeBoundingSphere();
+    this.minimapV = -1;
+  }
+
+  // ───────────────────────── ground command feedback & events ─────────────────────────
+  addCmdPing(x: number, z: number, color = '#4ade80') {
+    this.cmdPings.push({ x, z, color, t: 0, max: 0.72 });
+    if (this.cmdPings.length > 16) this.cmdPings.shift();
+  }
+
+  onEvent(e: SimEvent) {
+    if (!this.sim) return;
+    if (e.type === 'alert') {
+      this.mapPings.push({ x: e.x, z: e.z, t: 0, max: 4.5 });
+      if (this.mapPings.length > 8) this.mapPings.shift();
+      return;
+    }
+    if (e.type === 'float' && e.text && this.showFloats && !this.previewMode) {
+      const y = this.sim.groundY(e.x, e.z) + 1.1;
+      if (_v.set(e.x, y, e.z).distanceTo(this.camera.position) < 62) {
+        this.floats.push({ x: e.x, y, z: e.z, text: e.text, color: e.color || '#fde68a', t: 0, max: 1.45 });
+        if (this.floats.length > 36) this.floats.shift();
+      }
+      return;
+    }
+    const y = this.sim.groundY(e.x, e.z) + 0.2, P = this.particles, r = Math.random;
+    if (_v.set(e.x, y, e.z).distanceTo(this.camera.position) > 95) return;
+    if (e.type === 'hit') {
+      const boom = e.kind === 'boom';
+      const n = boom ? 20 : 4;
+      for (let i = 0; i < n; i++) {
+        P.emit(
+          e.x + (r() - 0.5) * (boom ? 0.8 : 0.3), y + 0.25, e.z + (r() - 0.5) * (boom ? 0.8 : 0.3),
+          (r() - 0.5) * (boom ? 3.8 : 1.2), 0.6 + r() * (boom ? 3.2 : 1.1), (r() - 0.5) * (boom ? 3.8 : 1.2),
+          0.7 + r() * 0.65, boom ? 38 : 14, 1.6,
+          e.kind === 'flesh' ? 0.72 : 0.82, e.kind === 'flesh' ? 0.14 : 0.7, e.kind === 'flesh' ? 0.1 : 0.52, 0.82,
+        );
+      }
+      if (boom) {
+        for (let i = 0; i < 7; i++) {
+          P.emit(e.x, y + 0.35, e.z, (r() - 0.5) * 1.8, 1.0 + r() * 1.6, (r() - 0.5) * 1.8, 0.45, 32, 0.8, 1.0, 0.62, 0.15, 0.95);
+        }
+      }
+    } else if (e.type === 'fire') {
+      for (let i = 0; i < 16; i++) {
+        P.emit(
+          e.x + (r() - 0.5) * 0.9, y + 0.15, e.z + (r() - 0.5) * 0.9,
+          (r() - 0.5) * 1.6, 0.9 + r() * 2.0, (r() - 0.5) * 1.6,
+          0.55 + r() * 0.45, 32, 1.0, 1.0, 0.45 + r() * 0.35, 0.08, 0.95,
+        );
+      }
+    } else if (e.type === 'trap') {
+      for (let i = 0; i < 8; i++) {
+        P.emit(e.x, y + 0.1, e.z, (r() - 0.5) * 1.5, 0.8 + r() * 1.2, (r() - 0.5) * 1.5, 0.55, 18, 1.4, 0.78, 0.22, 0.14, 0.85);
+      }
+    } else if (e.type === 'die') {
+      for (let i = 0; i < 6; i++) {
+        P.emit(e.x, y, e.z, (r() - 0.5) * 0.9, 0.3 + r() * 0.5, (r() - 0.5) * 0.9, 1.25, 22, 2.0, 0.74, 0.64, 0.48, 0.52);
+      }
+    } else if (e.type === 'destroy') {
+      const n = e.kind === 'quiet' ? 8 : 30;
+      for (let i = 0; i < n; i++) {
+        P.emit(
+          e.x + (r() - 0.5) * 2.2, y + r() * 1.1, e.z + (r() - 0.5) * 2.2,
+          (r() - 0.5) * 2.4, 0.6 + r() * 2.4, (r() - 0.5) * 2.4,
+          1.5 + r(), 54, 2.3, 0.68, 0.58, 0.46, 0.68,
+        );
+      }
+    } else if (e.type === 'build') {
+      for (let i = 0; i < 10; i++) {
+        P.emit(
+          e.x + 1 + (r() - 0.5) * 2, y + 0.1, e.z + 1 + (r() - 0.5) * 2,
+          (r() - 0.5) * 0.7, 0.45 + r() * 0.6, (r() - 0.5) * 0.7,
+          1.05, 26, 2.1, 0.88, 0.79, 0.6, 0.48,
+        );
+      }
+    }
+  }
+
+  // ───────────────────────── camera ─────────────────────────
+  setView(cx: number, cz: number) { this.ttx = cx; this.ttz = cz; this.clampTarget(); }
+  panScreen(dx: number, dy: number) {
+    const k = this.tdist * 0.00215, s = Math.sin(this.az), c = Math.cos(this.az);
+    this.ttx += (-dx * c - dy * s) * k;
+    this.ttz += (dx * s - dy * c) * k;
+    this.clampTarget();
+  }
+  panKeys(fx: number, fz: number, dt: number) {
+    const sp = this.tdist * 0.92 * dt, s = Math.sin(this.az), c = Math.cos(this.az);
+    this.ttx += (fx * c - fz * s) * sp;
+    this.ttz += (-fx * s - fz * c) * sp;
+    this.clampTarget();
+  }
+  clampTarget() {
+    if (!this.sim) return;
+    const N = this.sim.N;
+    this.ttx = Math.min(N, Math.max(0, this.ttx));
+    this.ttz = Math.min(N, Math.max(0, this.ttz));
+  }
+  rotate(d: number) { this.taz += d; }
+  tilt(d: number) { this.tpit = Math.min(1.26, Math.max(0.42, this.tpit + d)); }
+  zoom(f: number) { this.tdist = Math.min(92, Math.max(7.5, this.tdist * f)); }
+  resize(w: number, h: number) {
+    if (w < 2 || h < 2) return;
+    this.w = w; this.h = h;
+    this.dpr = Math.min(window.devicePixelRatio || 1, this.q.pixel);
+    this.renderer.setSize(w, h, false);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.overlay.width = Math.round(w * this.dpr);
+    this.overlay.height = Math.round(h * this.dpr);
+    this.octx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    this.particles.mat.uniforms.scale.value = (h * this.dpr) / 4.2;
+  }
+
+  // ───────────────────────── picking ─────────────────────────
+  ndc(cx: number, cy: number) {
+    const r = this.canvas.getBoundingClientRect();
+    return new THREE.Vector2(((cx - r.left) / r.width) * 2 - 1, -((cy - r.top) / r.height) * 2 + 1);
+  }
+  groundAt(cx: number, cy: number): { x: number; z: number } | null {
+    if (!this.sim) return null;
+    const rc = new THREE.Raycaster(); rc.setFromCamera(this.ndc(cx, cy), this.camera);
+    const o = rc.ray.origin, d = rc.ray.direction, m = this.sim.map;
+    let prev = 0;
+    for (let t = 0; t < 440; t += 0.65) {
+      const x = o.x + d.x * t, y = o.y + d.y * t, z = o.z + d.z * t;
+      if (x < -2 || z < -2 || x > m.size + 2 || z > m.size + 2) { prev = t; continue; }
+      if (y < m.hAt(x, z)) {
+        let a = prev, b = t;
+        for (let i = 0; i < 10; i++) {
+          const mid = (a + b) / 2, yy = o.y + d.y * mid;
+          if (yy < m.hAt(o.x + d.x * mid, o.z + d.z * mid)) b = mid; else a = mid;
+        }
+        return { x: o.x + d.x * b, z: o.z + d.z * b };
+      }
+      prev = t;
+    }
+    return null;
+  }
+  project(x: number, y: number, z: number): { sx: number; sy: number; ok: boolean } {
+    _v.set(x, y, z).project(this.camera);
+    return { sx: (_v.x * 0.5 + 0.5) * this.w, sy: (-_v.y * 0.5 + 0.5) * this.h, ok: _v.z < 1 && _v.z > -1 };
+  }
+  unitAt(cx: number, cy: number, f: (u: Unit) => boolean, px = 22): Unit | null {
+    const r = this.canvas.getBoundingClientRect(); let best: Unit | null = null, bd = px * px;
+    for (const u of this.sim.U.values()) {
+      if (u.mode === 'dead' || !f(u)) continue;
+      const p = this.project(u.x, this.sim.groundY(u.x, u.z) + 0.45, u.z); if (!p.ok) continue;
+      const dx = p.sx + r.left - cx, dy = p.sy + r.top - cy, d = dx * dx + dy * dy;
+      if (d < bd) { bd = d; best = u; }
+    }
+    return best;
+  }
+  unitsInRect(x0: number, y0: number, x1: number, y1: number, f: (u: Unit) => boolean): Unit[] {
+    const r = this.canvas.getBoundingClientRect(), out: Unit[] = [];
+    const ax = Math.min(x0, x1) - r.left, bx = Math.max(x0, x1) - r.left;
+    const ay = Math.min(y0, y1) - r.top, by = Math.max(y0, y1) - r.top;
+    for (const u of this.sim.U.values()) {
+      if (u.mode === 'dead' || !f(u)) continue;
+      const p = this.project(u.x, this.sim.groundY(u.x, u.z) + 0.45, u.z);
+      if (p.ok && p.sx >= ax && p.sx <= bx && p.sy >= ay && p.sy <= by) out.push(u);
+    }
+    return out;
+  }
+
+  // ───────────────────────── placement ghost + build grid + territory ring ─────────────────────────
+  setGhosts(list: { type: string; x: number; z: number; turn: number; ok: boolean }[], tip?: { x: number; z: number; text: string; ok: boolean } | null) {
+    this.uBuildGrid.value = list.length > 0 ? 1 : 0;
+    if (this.ring) this.ring.visible = list.length > 0;
+    this.ghostTip = tip ?? null;
+    while (this.ghosts.length < list.length && this.ghosts.length < 80) {
+      const m = new THREE.Mesh(); m.visible = false; m.renderOrder = 4; this.scene.add(m); this.ghosts.push(m);
+    }
+    this.ghosts.forEach((m, i) => {
+      const it = list[i];
+      if (!it) { m.visible = false; return; }
+      const def = BUILDINGS[it.type], e = this.lib.get(def.model, def.fp);
+      let set = this.ghostMats.get(def.model);
+      if (!set) {
+        const mk = (c: number) => e.mats.map((mm) => {
+          const cl = (mm as THREE.MeshStandardMaterial).clone();
+          cl.transparent = true; cl.opacity = 0.66; cl.depthWrite = false;
+          cl.emissive = new THREE.Color(c); cl.emissiveIntensity = 0.42;
+          return cl;
+        });
+        set = { good: mk(0x1db954), bad: mk(0xd92626) };
+        this.ghostMats.set(def.model, set);
+      }
+      m.geometry = e.geo;
+      m.material = it.ok ? set.good : set.bad;
+      m.visible = true;
+      const [w, d] = def.fp, [ow, od] = it.turn & 1 ? [d, w] : [w, d];
+      const y = this.sim.map.hAt(it.x + ow / 2, it.z + od / 2);
+      _p.set(it.x + ow / 2, y + 0.02, it.z + od / 2);
+      _q.setFromAxisAngle(_up, (it.turn * Math.PI) / 2);
+      _m.compose(_p, _q, _s.set(1, 1, 1));
+      _m.multiply(new THREE.Matrix4().makeTranslation(-w / 2, 0, d / 2));
+      m.matrixAutoUpdate = false; m.matrix.copy(_m); m.matrixWorldNeedsUpdate = true;
+    });
+  }
+  clearGhosts() {
+    this.uBuildGrid.value = 0;
+    if (this.ring) this.ring.visible = false;
+    this.ghostTip = null;
+    for (const g of this.ghosts) g.visible = false;
+  }
+
+  // ───────────────────────── building, spinning mill, pitch fire & visible stockpile piles ─────────────────────────
+  buildingItems() {
+    const out: Item[] = [], sim = this.sim;
+    const stockDecks = new Map<number, Building[]>();
+    const granBins = new Map<number, Building[]>();
+    const millStep = Math.floor(this.time * 4.5);
+    const fireStep = Math.floor(this.time * 8);
+
+    for (const b of sim.B.values()) {
+      const def = BUILDINGS[b.type];
+      let model = b.shut && def.modelAlt ? def.modelAlt : def.model;
+      // Animated spinning windmill sails!
+      if (b.type === 'mill' && b.prog >= 1 && (b.present > 0 || b.workers.length > 0 || this.previewMode)) {
+        model = MILL_FRAMES[(millStep + b.id) % MILL_FRAMES.length];
+      }
+      const e = this.lib.get(model, def.fp);
+      const [w, d] = def.fp, r = sim.rect(b), cx = (r.x0 + r.x1) / 2, cz = (r.z0 + r.z1) / 2;
+      _p.set(cx, b.y, cz);
+      _q.setFromAxisAngle(_up, (b.turn * Math.PI) / 2);
+      const sy = b.prog < 1 ? 0.12 + 0.88 * b.prog : 1;
+      _m.compose(_p, _q, _s.set(1, sy, 1));
+      _m.multiply(new THREE.Matrix4().makeTranslation(-w / 2, 0, d / 2));
+      const hpk = 0.58 + 0.42 * Math.min(1, b.hp / b.maxHp);
+      const tc = _tmp.set(TEAM_COLORS[b.team]);
+      // Subtle team accent on enemy buildings while keeping rich natural Fiefdom materials untouched!
+      const c = new THREE.Color(1, 1, 1).lerp(tc, b.team === 0 ? 0.03 : 0.12).multiplyScalar(hpk * (b.prog < 1 ? 1.08 : 1));
+      if (b.ladderUntil > sim.time) c.lerp(new THREE.Color(0xffe08a), 0.25);
+      out.push({ model, m: _m.clone(), c, r: e.radius + 3, x: cx, y: b.y + 1, z: cz });
+
+      // Active pitch ditch fire mesh!
+      if (b.type === 'pitchditch' && b.pitchFire > 0) {
+        const fm = PITCH_FRAMES[(fireStep + b.id) % PITCH_FRAMES.length];
+        out.push({ model: fm, m: _m.clone(), c: new THREE.Color(1, 1, 1), r: 2.5, x: cx, y: b.y + 0.5, z: cz });
+      }
+
+      // Waving faction banner
+      if (def.flag && b.prog >= 1) {
+        const fc = new THREE.Color(TEAM_COLORS[b.team]).multiplyScalar(1.15);
+        _p.set(cx, b.y + def.flag, cz);
+        _m.compose(_p, _q.setFromAxisAngle(_up, 0.4), _s.set(1, 1, 1));
+        out.push({ model: 'flag', m: _m.clone(), c: fc, r: 2, x: cx, y: b.y + def.flag, z: cz });
+      }
+
+      // Collect stockpile & granary tiles for live 3D resource piles!
+      if (b.prog >= 1 && b.type === 'stockpile') {
+        let l = stockDecks.get(b.team); if (!l) { l = []; stockDecks.set(b.team, l); }
+        l.push(b);
+      } else if (b.prog >= 1 && b.type === 'granary') {
+        let l = granBins.get(b.team); if (!l) { l = []; granBins.set(b.team, l); }
+        l.push(b);
+      }
+    }
+
+    const white = new THREE.Color(1, 1, 1);
+    // Render real 3D goods piles directly on stockpile decks!
+    for (const [team, decks] of stockDecks) {
+      const res = sim.teams[team]?.res; if (!res) continue;
+      let idx = 0;
+      for (const spec of STOCK_PILE_ORDER) {
+        const amt = res[spec.res] || 0;
+        if (amt < 4 || idx >= decks.length) continue;
+        const lvl = amt >= spec.step * 2.5 ? 3 : amt >= spec.step ? 2 : 1;
+        const b = decks[idx++];
+        _p.set(b.x + 0.5, b.y + 0.06, b.z + 0.5);
+        _m.compose(_p, _q.identity(), _s.set(0.95, 0.95, 0.95));
+        _m.multiply(new THREE.Matrix4().makeTranslation(-0.5, 0, 0.5));
+        out.push({ model: `${spec.prefix}_${lvl}`, m: _m.clone(), c: white, r: 2, x: b.x + 0.5, y: b.y + 0.5, z: b.z + 0.5 });
+      }
+    }
+    // Render real 3D food bins directly on granary decks!
+    for (const [team, bins] of granBins) {
+      const res = sim.teams[team]?.res; if (!res) continue;
+      let idx = 0;
+      for (const spec of FOOD_BIN_ORDER) {
+        const amt = res[spec.res] || 0;
+        if (amt < 4 || idx >= bins.length) continue;
+        const lvl = amt >= spec.step * 2.2 ? 3 : amt >= spec.step ? 2 : 1;
+        const b = bins[idx++];
+        _p.set(b.x + 0.5, b.y + 0.05, b.z + 0.5);
+        _m.compose(_p, _q.identity(), _s.set(0.96, 0.96, 0.96));
+        _m.multiply(new THREE.Matrix4().makeTranslation(-0.5, 0, 0.5));
+        out.push({ model: `${spec.prefix}_${lvl}`, m: _m.clone(), c: white, r: 2, x: b.x + 0.5, y: b.y + 0.5, z: b.z + 0.5 });
+      }
+    }
+
+    this.bBatch.items = out;
+  }
+
+  envItems() {
+    const out: Item[] = [], sim = this.sim, m = sim.map;
+    let seed = m.seed * 13 + 7;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    for (const t of m.trees) {
+      if (t.wood <= 0) continue;
+      const name = TREE_MODELS[t.k], e = this.lib.get(name), s = 0.88 + rnd() * 0.46, y = m.hAt(t.x, t.z);
+      const tint = 0.92 + rnd() * 0.14;
+      _p.set(t.x, y, t.z); _q.setFromAxisAngle(_up, rnd() * 6.283);
+      _m.compose(_p, _q, _s.set(s, s, s));
+      _m.multiply(new THREE.Matrix4().makeTranslation(-0.55, 0, 0.55));
+      out.push({ model: name, m: _m.clone(), c: new THREE.Color(tint, tint * 1.01, tint * 0.96), r: e.radius * s + 2.2, x: t.x, y: y + 1.1, z: t.z });
+    }
+    for (const d of m.decor()) {
+      const name = d.m, e = this.lib.get(name), y = m.hAt(d.x, d.z);
+      const tint = 0.9 + rnd() * 0.16;
+      _p.set(d.x, y, d.z); _q.setFromAxisAngle(_up, d.rot);
+      _m.compose(_p, _q, _s.set(d.s, d.s, d.s));
+      _m.multiply(new THREE.Matrix4().makeTranslation(-0.5, 0, 0.5));
+      out.push({ model: name, m: _m.clone(), c: new THREE.Color(tint, tint, tint * 0.96), r: e.radius * d.s + 1.6, x: d.x, y: y + 0.5, z: d.z });
+    }
+    this.eBatch.items = out;
+  }
+
+  // ───────────────────────── main frame ─────────────────────────
+  frame(dt: number) {
+    const sim = this.sim; if (!sim) return;
+    this.time += dt;
+    this.uFlagTime.value = this.time;
+    this.uWaterTime.value = this.time;
+
+    if (this.previewMode) {
+      this.taz += dt * 0.11;
+    }
+
+    const k = 1 - Math.pow(0.0005, dt);
+    this.tx += (this.ttx - this.tx) * k;
+    this.tz += (this.ttz - this.tz) * k;
+    this.az += (this.taz - this.az) * k;
+    this.dist += (this.tdist - this.dist) * k;
+    this.pit += (this.tpit - this.pit) * k;
+
+    const gy = sim.map.hAt(this.tx, this.tz), cp = Math.cos(this.pit), sp = Math.sin(this.pit);
+    this.camera.position.set(
+      this.tx + Math.sin(this.az) * cp * this.dist,
+      gy + sp * this.dist,
+      this.tz + Math.cos(this.az) * cp * this.dist,
+    );
+    this.camera.lookAt(this.tx, gy + 0.3, this.tz);
+    this.camera.updateMatrixWorld();
+    this.skyMesh.position.copy(this.camera.position);
+
+    this.pv.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
+    this.fr.setFromProjectionMatrix(this.pv);
+
+    this.lighting(gy);
+
+    if (sim.mV !== this.seenM) { this.seenM = sim.mV; this.updateTerrain(); this.seenT = -1; }
+    this.itemT -= dt;
+    // Fast refresh (~0.18s) so spinning windmill sails & pitch fires animate crisply!
+    if (sim.bV !== this.seenB || this.itemT <= 0) { this.itemT = 0.18; this.seenB = sim.bV; this.buildingItems(); }
+    if (sim.tV !== this.seenT) { this.seenT = sim.tV; this.envItems(); }
+
+    this.bBatch.refresh(this.fr, this.camera.position, this.q.maxDist + this.dist * 0.55, 52);
+    this.eBatch.refresh(this.fr, this.camera.position, Math.min(this.q.maxDist, 46 + this.dist * 1.7), 34);
+
+    this.updateUnits();
+    this.updateProjectiles(dt);
+    this.updateBirds(dt);
+    this.updateEffects(dt);
+    this.updateFireLights();
+    this.updateSelection();
+
+    // Dual-offset oasis water animation
+    this.lib.waterCol.offset.set((this.time * 0.011) % 1, (this.time * 0.007) % 1);
+    this.lib.waterNrm.offset.set((-this.time * 0.016) % 1, (this.time * 0.012) % 1);
+
+    this.renderer.render(this.scene, this.camera);
+    this.drawOverlay(dt);
+  }
+
+  effectiveTod(): number {
+    if (this.todMode === 'day') return 0.42;
+    if (this.todMode === 'golden') return 0.725;
+    if (this.todMode === 'night') return 0.03;
+    return this.sim.tod;
+  }
+
+  lighting(gy: number) {
+    const t = this.effectiveTod();
+    const ang = (t - 0.25) * Math.PI * 2;
+    const s = Math.sin(ang);
+    const day = THREE.MathUtils.smoothstep(s, -0.06, 0.34);
+    const duskK = THREE.MathUtils.smoothstep(s, -0.16, 0.06) * (1 - THREE.MathUtils.smoothstep(s, 0.08, 0.42));
+    const el = Math.max(0.24, s);
+    const dir = _v.set(Math.cos(ang) * 0.85, el * 1.45, -0.55).normalize();
+
+    // Texel-snapped shadow camera target prevents jagged shadow crawl during smooth panning!
+    const ext = Math.min(72, 16 + this.dist * 0.96);
+    const texel = (ext * 2) / Math.max(512, this.q.shadow);
+    const sx = Math.round(this.tx / texel) * texel;
+    const sz = Math.round(this.tz / texel) * texel;
+
+    this.sun.position.set(sx + dir.x * 85, gy + dir.y * 85, sz + dir.z * 85);
+    this.sun.target.position.set(sx, gy, sz);
+    const sc = this.sun.shadow.camera;
+    if (Math.abs(sc.right - ext) > 0.3) {
+      sc.left = -ext; sc.right = ext; sc.top = ext; sc.bottom = -ext;
+      sc.near = 2; sc.far = 260;
+      sc.updateProjectionMatrix();
+    }
+
+    const warm = 1 - THREE.MathUtils.smoothstep(s, 0.14, 0.6);
+    this.sun.color.setRGB(1.0, 0.94 - warm * 0.27, 0.81 - warm * 0.44).lerp(_c.setRGB(0.45, 0.56, 0.88), 1 - day);
+    this.sun.intensity = 0.65 + day * 3.15;
+
+    // Warm desert sand bounce fill light (makes shadowed sandstone walls glow rich ochre instead of cold grey!)
+    this.bounce.position.set(this.tx - dir.x * 50, gy + 16, this.tz - dir.z * 50);
+    this.bounce.target.position.set(this.tx, gy, this.tz);
+    this.bounce.color.setRGB(0.92, 0.72, 0.46).lerp(_c.setRGB(0.18, 0.24, 0.42), 1 - day);
+    this.bounce.intensity = 0.2 + day * 0.95 + duskK * 0.35;
+
+    this.hemi.color.setRGB(0.76, 0.88, 1.0).lerp(_c.setRGB(0.24, 0.32, 0.56), 1 - day);
+    this.hemi.groundColor.setRGB(0.88, 0.69, 0.45).lerp(_c.setRGB(0.1, 0.12, 0.2), 1 - day);
+    this.hemi.intensity = 0.42 + day * 0.95;
+
+    // Update sky dome + fog smoothly
+    const topDay = _c.set(0x3a79c4), topDusk = _tmp.set(0x4c406f), topNight = new THREE.Color(0x091024);
+    const horDay = new THREE.Color(0xead7b4), horDusk = new THREE.Color(0xf09d62), horNight = new THREE.Color(0x131d36);
+    const midDay = new THREE.Color(0xaccce8), midDusk = new THREE.Color(0xd88464), midNight = new THREE.Color(0x0d162c);
+
+    this.skyUniforms.uTop.value.copy(topNight).lerp(topDusk, duskK).lerp(topDay, day);
+    this.skyUniforms.uMid.value.copy(midNight).lerp(midDusk, duskK).lerp(midDay, day);
+    this.skyUniforms.uHorizon.value.copy(horNight).lerp(horDusk, duskK).lerp(horDay, day);
+    this.skyUniforms.uSunDir.value.copy(dir);
+    this.skyUniforms.uSunCol.value.copy(this.sun.color);
+    this.skyUniforms.uNight.value = Math.max(0, 1 - day * 1.2 - duskK * 0.8);
+
+    const fogC = this.skyUniforms.uHorizon.value;
+    (this.scene.background as THREE.Color).copy(fogC);
+    const fg = this.scene.fog as THREE.Fog;
+    fg.color.copy(fogC);
+    fg.near = 62 + this.dist * 0.7;
+    fg.far = 195 + this.dist * 2.1;
+
+    // Tint water deeper at night / warm turquoise in day
+    if (this.waterMat) {
+      this.waterMat.color.set(0x2887ae).lerp(new THREE.Color(0x102840), 1 - day);
+    }
+  }
+
+  updateFireLights() {
+    const maxL = this.q.lights;
+    if (maxL <= 0) return;
+    const cands: { x: number; y: number; z: number; d: number; str: number }[] = [];
+    for (const b of this.sim.B.values()) {
+      if (b.prog < 1) continue;
+      if (b.type === 'campfire' || b.pitchFire > 0 || b.burn > 0) {
+        const c = this.sim.center(b);
+        const d = (c.x - this.tx) ** 2 + (c.z - this.tz) ** 2;
+        if (d < 1600) {
+          cands.push({ x: c.x, y: b.y + (b.type === 'campfire' ? 0.9 : 1.5), z: c.z, d, str: b.pitchFire > 0 ? 11 : b.burn > 0 ? 9 : 6 });
+        }
+      }
+    }
+    cands.sort((a, b) => a.d - b.d);
+    const nightBoost = 0.45 + this.skyUniforms.uNight.value * 1.8;
+    for (let i = 0; i < this.fireLights.length; i++) {
+      const pl = this.fireLights[i];
+      if (i >= maxL || i >= cands.length) { pl.visible = false; continue; }
+      const ct = cands[i];
+      pl.visible = true;
+      pl.position.set(ct.x, ct.y, ct.z);
+      pl.intensity = ct.str * nightBoost * (0.86 + Math.sin(this.time * 14 + i * 3.1) * 0.14);
+    }
+  }
+
+  updateUnits() {
+    const sim = this.sim;
+    const counts = new Map<string, number>();
+    const siegeCounts = new Map<string, number>();
+    let horses = 0, warhorses = 0, dots = 0;
+    for (const m of this.unitMeshes.values()) m.count = 0;
+    const maxD2 = (this.q.maxDist + this.dist) ** 2, sph = new THREE.Sphere();
+    const cam = this.camera.position;
+
+    for (const u of sim.U.values()) {
+      const dx = u.x - cam.x, dz = u.z - cam.z;
+      if (dx * dx + dz * dz > maxD2) continue;
+      const def = UNITS[u.type], y = sim.groundY(u.x, u.z);
+      sph.center.set(u.x, y + 0.45, u.z); sph.radius = 1.7;
+      if (!this.fr.intersectsSphere(sph)) continue;
+
+      const tCol = _tmp.set(TEAM_COLORS[u.team]);
+      _c.set(0xffffff).lerp(tCol, def.role === 'civil' ? 0.1 : 0.34);
+      if (u.mode === 'dead') _c.multiplyScalar(0.8);
+      const fall = Math.min(1, u.deadT / 0.85), amp = u.mv > 0 ? 1 : 0;
+
+      // Subtle faction ground disc beneath alive military units
+      if (u.mode !== 'dead' && def.role !== 'civil' && dots < 700) {
+        const ds = def.role === 'siege' ? 3.2 : def.horse ? 1.8 : 1.15;
+        _m.compose(_p.set(u.x, y + 0.03, u.z), _q.identity(), _s.set(ds, 1, ds));
+        this.teamDots.setMatrixAt(dots, _m);
+        this.teamDots.setColorAt(dots, tCol);
+        dots++;
+      }
+
+      if (def.mesh) {
+        const name = def.mesh, mesh = this.siegeMeshes.get(name)!, n = siegeCounts.get(name) || 0;
+        if (n >= 48) continue;
+        // Articulated siege recoil / ram-lunge animation when attacking!
+        const recoil = u.atkT > 0 ? Math.sin((u.atkT / 0.45) * Math.PI) : 0;
+        const fwd = name === 'ram' ? recoil * 0.42 : -recoil * 0.14;
+        const px = u.x + Math.sin(u.face) * fwd, pz = u.z + Math.cos(u.face) * fwd;
+        const sc = def.scale || 0.56;
+        _p.set(px, y, pz);
+        _q.setFromAxisAngle(_up, u.face + Math.PI);
+        if (recoil > 0 && name === 'catapult') {
+          const pitch = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), recoil * 0.14);
+          _q.multiply(pitch);
+        }
+        _m.compose(_p, _q, _s.set(sc, sc * (u.mode === 'dead' ? Math.max(0.2, 1 - fall * 0.8) : 1), sc));
+        mesh.setMatrixAt(n, _m);
+        siegeCounts.set(name, n + 1);
+        continue;
+      }
+
+      const body = this.unitMeshes.has(def.body) ? def.body : 'peasant';
+      const mesh = this.unitMeshes.get(body)!, n = counts.get(body) || 0;
+      if (n >= (this.unitCap.get(body) || 0)) continue;
+      // Lift wall-climbing assassins & ladder climbers visually up onto the rampart!
+      const ti = Math.floor(u.z) * sim.N + Math.floor(u.x);
+      const onWall = sim.occ[ti] && BUILDINGS[sim.B.get(sim.occ[ti])?.type || '']?.kind === 'wall' ? 0.92 : 0;
+      const sc = def.horse ? 1.85 : 2.15;
+      const yy = y + onWall + (def.horse ? 0.31 * 1.85 : 0);
+      _p.set(u.x, yy, u.z);
+      _q.setFromAxisAngle(_up, u.face);
+      _m.compose(_p, _q, _s.set(sc, sc, sc));
+      mesh.setMatrixAt(n, _m);
+      mesh.setColorAt(n, _c);
+      (mesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).setXYZW(n, u.phase % 1, u.st, amp, fall);
+      counts.set(body, n + 1);
+
+      if (def.horse) {
+        _p.set(u.x, y, u.z);
+        _m.compose(_p, _q, _s.set(1.88, 1.88, 1.88));
+        const hc = _c.set(0xffffff).lerp(tCol, def.armoredHorse ? 0.24 : 0.1);
+        if (def.armoredHorse && warhorses < 140) {
+          this.warhorseMesh.setMatrixAt(warhorses, _m);
+          this.warhorseMesh.setColorAt(warhorses, hc);
+          (this.warhorseMesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).setXYZW(warhorses, u.phase % 1, 5, amp, fall);
+          warhorses++;
+        } else if (horses < 180) {
+          this.horseMesh.setMatrixAt(horses, _m);
+          this.horseMesh.setColorAt(horses, hc);
+          (this.horseMesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).setXYZW(horses, u.phase % 1, 5, amp, fall);
+          horses++;
+        }
+      }
+    }
+
+    for (const [name, mesh] of this.unitMeshes) {
+      mesh.count = counts.get(name) || 0;
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      (mesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).needsUpdate = true;
+    }
+    this.horseMesh.count = horses; this.horseMesh.instanceMatrix.needsUpdate = true;
+    if (this.horseMesh.instanceColor) this.horseMesh.instanceColor.needsUpdate = true;
+    (this.horseMesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).needsUpdate = true;
+
+    this.warhorseMesh.count = warhorses; this.warhorseMesh.instanceMatrix.needsUpdate = true;
+    if (this.warhorseMesh.instanceColor) this.warhorseMesh.instanceColor.needsUpdate = true;
+    (this.warhorseMesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).needsUpdate = true;
+
+    this.teamDots.count = dots; this.teamDots.instanceMatrix.needsUpdate = true;
+    if (this.teamDots.instanceColor) this.teamDots.instanceColor.needsUpdate = true;
+
+    for (const [name, mesh] of this.siegeMeshes) {
+      mesh.count = siegeCounts.get(name) || 0;
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+  }
+
+  updateProjectiles(dt: number) {
+    let a = 0, fa = 0, bo = 0, s = 0, fp = 0;
+    this.trailT -= dt;
+    const emitTrail = this.trailT <= 0;
+    if (emitTrail) this.trailT = 0.045;
+
+    for (const p of this.sim.proj) {
+      const k = Math.min(1, p.t / p.dur), kn = Math.min(1, k + 0.03);
+      const nx = p.sx + (p.tx - p.sx) * kn, nz = p.sz + (p.tz - p.sz) * kn;
+      const arc = p.kind === 'stone' ? 2.8 : p.kind === 'fire' ? 1.8 : p.kind === 'bolt' ? 0.28 : 0.85;
+      const ny = p.sy + (this.sim.groundY(p.tx, p.tz) + 0.3 - p.sy) * kn + Math.sin(kn * Math.PI) * arc * Math.min(1.6, p.dur);
+      _v.set(nx - p.x, ny - p.y, nz - p.z);
+      if (_v.lengthSq() < 1e-8) _v.set(0, -1, 0);
+      _m.lookAt(_p.set(0, 0, 0), _v.normalize(), _up);
+      _q.setFromRotationMatrix(_m);
+
+      if (p.kind === 'arrow' && a < 200) {
+        _m.compose(_p.set(p.x, p.y, p.z), _q, _s.set(1, 1, 1));
+        this.arrows.setMatrixAt(a++, _m);
+      } else if (p.kind === 'fireArrow' && fa < 120) {
+        _m.compose(_p.set(p.x, p.y, p.z), _q, _s.set(1.1, 1.1, 1.1));
+        this.fireArrows.setMatrixAt(fa++, _m);
+        if (emitTrail) this.particles.emit(p.x, p.y, p.z, 0, 0.25, 0, 0.25, 11, 0.5, 1.0, 0.55, 0.1, 0.85);
+      } else if (p.kind === 'bolt' && bo < 64) {
+        _m.compose(_p.set(p.x, p.y, p.z), _q, _s.set(1, 1, 1));
+        this.bolts.setMatrixAt(bo++, _m);
+      } else if (p.kind === 'stone' && s < 40) {
+        _q.setFromEuler(new THREE.Euler(this.time * 6, this.time * 4, 0));
+        _m.compose(_p.set(p.x, p.y, p.z), _q, _s.set(1.15, 1.15, 1.15));
+        this.stones.setMatrixAt(s++, _m);
+        if (emitTrail) this.particles.emit(p.x, p.y, p.z, 0, 0.15, 0, 0.32, 16, 1.2, 0.72, 0.66, 0.55, 0.4);
+      } else if (p.kind === 'fire' && fp < 48) {
+        _m.compose(_p.set(p.x, p.y, p.z), _q, _s.set(1.2, 1.2, 1.2));
+        this.firePots.setMatrixAt(fp++, _m);
+        if (emitTrail) this.particles.emit(p.x, p.y, p.z, 0, 0.4, 0, 0.34, 19, 0.9, 1.0, 0.48, 0.08, 0.9);
+      }
+    }
+    this.arrows.count = a; this.arrows.instanceMatrix.needsUpdate = true;
+    this.fireArrows.count = fa; this.fireArrows.instanceMatrix.needsUpdate = true;
+    this.bolts.count = bo; this.bolts.instanceMatrix.needsUpdate = true;
+    this.stones.count = s; this.stones.instanceMatrix.needsUpdate = true;
+    this.firePots.count = fp; this.firePots.instanceMatrix.needsUpdate = true;
+  }
+
+  updateBirds(dt: number) {
+    let n = 0;
+    for (let i = 0; i < this.birds.length; i++) {
+      const b = this.birds[i];
+      b.a += b.sp * dt;
+      const x = b.cx + Math.cos(b.a) * b.r;
+      const z = b.cz + Math.sin(b.a) * b.r;
+      const flap = 1 + Math.sin(this.time * 4.5 + i * 2.1) * 0.22;
+      _p.set(x, b.y + Math.sin(this.time * 0.9 + i) * 0.4, z);
+      _q.setFromAxisAngle(_up, -b.a + (b.sp > 0 ? 0 : Math.PI));
+      _m.compose(_p, _q, _s.set(1, flap, 1));
+      this.birdMesh.setMatrixAt(n++, _m);
+    }
+    this.birdMesh.count = n;
+    this.birdMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  updateEffects(dt: number) {
+    const P = this.particles, r = Math.random;
+    // Fire & pitch flames
+    this.burnT -= dt;
+    if (this.burnT <= 0) {
+      this.burnT = 0.14; let n = 0;
+      for (const b of this.sim.B.values()) {
+        if ((!b.burn && b.pitchFire <= 0) || n > 14) continue;
+        const c = this.sim.center(b);
+        if (_v.set(c.x, b.y, c.z).distanceTo(this.camera.position) > 78) continue;
+        n++;
+        const by = b.pitchFire > 0 ? b.y + 0.3 : b.y + 1.1;
+        P.emit(c.x + (r() - 0.5) * 1.1, by + 0.4, c.z + (r() - 0.5) * 1.1, (r() - 0.5) * 0.25, 1.0 + r() * 0.8, (r() - 0.5) * 0.25, 1.3, 38, 2.4, 0.18, 0.17, 0.16, 0.58);
+        if (r() < 0.72) {
+          P.emit(c.x + (r() - 0.5) * 0.9, by, c.z + (r() - 0.5) * 0.9, (r() - 0.5) * 0.15, 0.9 + r() * 0.6, (r() - 0.5) * 0.15, 0.48, 30, 0.3, 1.0, 0.52 + r() * 0.26, 0.08, 0.92);
+        }
+      }
+    }
+    // Campfire sparks & cozy chimney smoke from active bakeries / forges / inns!
+    this.smokeT -= dt;
+    if (this.smokeT <= 0) {
+      this.smokeT = 0.34; let sN = 0;
+      for (const b of this.sim.B.values()) {
+        if (b.prog < 1 || sN > 14) continue;
+        const def = BUILDINGS[b.type];
+        if (!def.smoke) continue;
+        if (b.type !== 'campfire' && b.present <= 0 && !this.previewMode) continue;
+        const c = this.sim.center(b);
+        if (_v.set(c.x, b.y, c.z).distanceTo(this.camera.position) > 68) continue;
+        sN++;
+        if (b.type === 'campfire') {
+          P.emit(c.x + (r() - 0.5) * 0.18, b.y + 0.38, c.z + (r() - 0.5) * 0.18, 0.12, 0.75 + r() * 0.4, 0.06, 0.65, 11, 0.2, 1.0, 0.62, 0.14, 0.9);
+          P.emit(c.x, b.y + 0.55, c.z, 0.22, 0.6 + r() * 0.25, 0.1, 1.7, 16, 2.2, 0.85, 0.8, 0.72, 0.22);
+        } else {
+          P.emit(c.x + (r() - 0.5) * 0.3, b.y + def.smoke, c.z + (r() - 0.5) * 0.3, 0.32, 0.55 + r() * 0.25, 0.14, 2.1, 18, 2.4, 0.88, 0.84, 0.78, 0.24);
+        }
+      }
+    }
+    // Ambient sunlit desert dust motes drifting across the breeze
+    this.dustT -= dt;
+    if (this.dustT <= 0 && this.q.maxDist >= 80) {
+      this.dustT = 0.22;
+      const rx = this.tx + (r() - 0.5) * 32, rz = this.tz + (r() - 0.5) * 32;
+      const ry = this.sim.groundY(rx, rz) + 0.3 + r() * 2.4;
+      P.emit(rx, ry, rz, 0.9 + r() * 0.7, 0.05 + r() * 0.15, 0.3 + r() * 0.3, 3.2, 22, 1.8, 0.92, 0.81, 0.62, 0.12);
+    }
+    this.particles.update(dt);
+  }
+
+  updateSelection() {
+    let n = 0; const sim = this.sim;
+    const pulse = 1.18 + Math.sin(this.time * 5) * 0.08;
+    for (const id of this.selected) {
+      const u = sim.U.get(id); if (!u || u.mode === 'dead' || n >= 500) continue;
+      const def = UNITS[u.type];
+      const sc = def.role === 'siege' ? 2.6 : def.horse ? 1.6 : pulse;
+      _m.compose(_p.set(u.x, sim.groundY(u.x, u.z) + 0.045, u.z), _q.identity(), _s.set(sc, 1, sc));
+      this.rings.setMatrixAt(n++, _m);
+    }
+    this.rings.count = n;
+    this.rings.instanceMatrix.needsUpdate = true;
+
+    const b = this.selBuilding ? sim.B.get(this.selBuilding) : null;
+    if (b) {
+      const r = sim.rect(b), y = b.y + 0.08;
+      const a = this.selBoxGeo.getAttribute('position') as THREE.BufferAttribute;
+      const c = [[r.x0 - 0.05, r.z0 - 0.05], [r.x1 + 0.05, r.z0 - 0.05], [r.x1 + 0.05, r.z1 + 0.05], [r.x0 - 0.05, r.z1 + 0.05]];
+      let i = 0;
+      for (let k = 0; k < 4; k++) {
+        const p0 = c[k], p1 = c[(k + 1) % 4];
+        a.setXYZ(i++, p0[0], y, p0[1]); a.setXYZ(i++, p1[0], y, p1[1]);
+      }
+      // Corner vertical ticks
+      for (let k = 0; k < 4; k++) {
+        a.setXYZ(i++, c[k][0], y, c[k][1]); a.setXYZ(i++, c[k][0], y + 0.55, c[k][1]);
+      }
+      for (; i < 24; i++) a.setXYZ(i, 0, -99, 0);
+      a.needsUpdate = true;
+      this.selBox.visible = true;
+    } else this.selBox.visible = false;
+
+    const team0 = sim.teams[0], kb = sim.keepOf(0);
+    if (kb && team0 && this.ring) {
+      const c = sim.center(kb);
+      this.ring.position.set(c.x, kb.y + 0.25, c.z);
+      this.ring.scale.set(team0.territory, 1, team0.territory);
+    }
+  }
+
+  // ───────────────────────── crisp HiDPI 2D tactical overlay ─────────────────────────
+  drawOverlay(dt: number) {
+    const c = this.octx, sim = this.sim;
+    c.clearRect(0, 0, this.w, this.h);
+    if (this.previewMode) return;
+
+    // Ground move/attack pulsing command rings
+    for (let i = this.cmdPings.length - 1; i >= 0; i--) {
+      const gp = this.cmdPings[i];
+      gp.t += dt;
+      if (gp.t >= gp.max) { this.cmdPings.splice(i, 1); continue; }
+      const k = gp.t / gp.max;
+      const p = this.project(gp.x, sim.groundY(gp.x, gp.z) + 0.08, gp.z);
+      if (!p.ok) continue;
+      c.save();
+      c.globalAlpha = 1 - k;
+      c.strokeStyle = gp.color;
+      c.lineWidth = 2.2;
+      c.beginPath();
+      c.ellipse(p.sx, p.sy, 6 + k * 24, (6 + k * 24) * 0.55, 0, 0, Math.PI * 2);
+      c.stroke();
+      c.restore();
+    }
+
+    const bar = (sx: number, sy: number, w: number, k: number, col: string) => {
+      const kk = Math.max(0, Math.min(1, k));
+      c.fillStyle = 'rgba(10,8,6,0.75)';
+      c.fillRect(sx - w / 2 - 1, sy - 1, w + 2, 5);
+      c.fillStyle = col;
+      c.fillRect(sx - w / 2, sy, w * kk, 3);
+    };
+
+    let n = 0;
+    for (const u of sim.U.values()) {
+      if (u.mode === 'dead' || n > 150) continue;
+      const sel = this.selected.has(u.id);
+      if (!sel && u.hp >= u.maxHp - 0.5 && u.kills < 3) continue;
+      const p = this.project(u.x, sim.groundY(u.x, u.z) + (UNITS[u.type].horse ? 1.55 : 1.05), u.z);
+      if (!p.ok || p.sx < -24 || p.sx > this.w + 24 || p.sy < -20 || p.sy > this.h + 20) continue;
+      n++;
+      if (sel || u.hp < u.maxHp - 0.5) {
+        const col = u.team === 0 ? '#4ade80' : sim.allied(0, u.team) ? '#60a5fa' : '#f87171';
+        bar(p.sx, p.sy, UNITS[u.type].role === 'siege' ? 36 : 22, u.hp / u.maxHp, col);
+      }
+      if (u.kills >= 3 && (sel || this.dist < 32)) {
+        const stars = u.kills >= 12 ? '★★★' : u.kills >= 6 ? '★★' : '★';
+        c.font = 'bold 9px sans-serif';
+        c.textAlign = 'center';
+        c.fillStyle = '#fde047';
+        c.fillText(stars, p.sx, p.sy - 3);
+      }
+    }
+
+    for (const b of sim.B.values()) {
+      const sel = b.id === this.selBuilding;
+      const scaled = b.ladderUntil > sim.time;
+      if (!sel && b.hp >= b.maxHp - 1 && b.prog >= 1 && !scaled) continue;
+      const cc = sim.center(b);
+      const p = this.project(cc.x, b.y + 2.2, cc.z);
+      if (!p.ok || p.sx < -45 || p.sx > this.w + 45) continue;
+      if (sel || b.hp < b.maxHp - 1 || b.prog < 1) {
+        bar(p.sx, p.sy, 46, b.prog < 1 ? b.prog : b.hp / b.maxHp, b.prog < 1 ? '#facc15' : b.team === 0 ? '#4ade80' : sim.allied(0, b.team) ? '#60a5fa' : '#f87171');
+      }
+      if (scaled) {
+        c.font = 'bold 11px sans-serif'; c.textAlign = 'center';
+        c.fillStyle = '#fde047'; c.fillText('🪜', p.sx, p.sy - 6);
+      }
+    }
+
+    // Floating economy / siege crit popups
+    c.font = 'bold 11px Vazirmatn, Tahoma, sans-serif';
+    c.textAlign = 'center';
+    for (let i = this.floats.length - 1; i >= 0; i--) {
+      const fl = this.floats[i];
+      fl.t += dt;
+      if (fl.t >= fl.max) { this.floats.splice(i, 1); continue; }
+      const k = fl.t / fl.max;
+      const p = this.project(fl.x, fl.y + k * 1.15, fl.z);
+      if (!p.ok) continue;
+      c.save();
+      c.globalAlpha = k < 0.2 ? k / 0.2 : 1 - (k - 0.2) / 0.8;
+      c.fillStyle = 'rgba(0,0,0,0.75)';
+      c.fillText(fl.text, p.sx + 1, p.sy + 1);
+      c.fillStyle = fl.color;
+      c.fillText(fl.text, p.sx, p.sy);
+      c.restore();
+    }
+
+    // Placement tooltip floating above the ghost building
+    if (this.ghostTip && this.ghostTip.text) {
+      const p = this.project(this.ghostTip.x, sim.groundY(this.ghostTip.x, this.ghostTip.z) + 1.8, this.ghostTip.z);
+      if (p.ok) {
+        c.save();
+        c.font = '600 11px Vazirmatn, Tahoma, sans-serif';
+        const tw = c.measureText(this.ghostTip.text).width + 14;
+        const bx = Math.min(this.w - tw - 8, Math.max(8, p.sx - tw / 2));
+        const by = Math.max(46, p.sy - 26);
+        c.fillStyle = this.ghostTip.ok ? 'rgba(18, 28, 18, 0.88)' : 'rgba(65, 16, 16, 0.92)';
+        c.strokeStyle = this.ghostTip.ok ? '#4ade80' : '#f87171';
+        c.lineWidth = 1;
+        c.beginPath();
+        c.roundRect(bx, by, tw, 21, 6);
+        c.fill(); c.stroke();
+        c.fillStyle = this.ghostTip.ok ? '#dcfce7' : '#fee2e2';
+        c.textAlign = 'center';
+        c.fillText(this.ghostTip.text, bx + tw / 2, by + 14);
+        c.restore();
+      }
+    }
+
+    // Advance radar alert pings
+    for (let i = this.mapPings.length - 1; i >= 0; i--) {
+      this.mapPings[i].t += dt;
+      if (this.mapPings[i].t >= this.mapPings[i].max) this.mapPings.splice(i, 1);
+    }
+  }
+
+  // ───────────────────────── enhanced minimap with roads + radar pings ─────────────────────────
+  drawMinimap(ctx: CanvasRenderingContext2D, size: number) {
+    const sim = this.sim, N = sim.N, m = sim.map;
+    if (!this.minimapBase || this.minimapV !== sim.mV || this.minimapBase.width !== N) {
+      const cv = this.minimapBase || document.createElement('canvas');
+      cv.width = cv.height = N;
+      const x = cv.getContext('2d')!, img = x.createImageData(N, N);
+      for (let z = 0; z < N; z++) for (let xx = 0; xx < N; xx++) {
+        const ti = z * N + xx, t = m.t[ti], col = MINIMAP_COLORS[t];
+        const v = parseInt(col.slice(1), 16);
+        const sh = 0.78 + (m.h[z * (N + 1) + xx] + 1) * 0.068;
+        let r = ((v >> 16) & 255) * sh, g = ((v >> 8) & 255) * sh, b = (v & 255) * sh;
+        if (m.road[ti] > 70) {
+          const rk = (m.road[ti] / 255) * 0.42;
+          r = r * (1 - rk) + 168 * rk; g = g * (1 - rk) + 132 * rk; b = b * (1 - rk) + 86 * rk;
+        }
+        const i = ti * 4;
+        img.data[i] = Math.min(255, r); img.data[i + 1] = Math.min(255, g); img.data[i + 2] = Math.min(255, b); img.data[i + 3] = 255;
+      }
+      x.putImageData(img, 0, 0);
+      this.minimapBase = cv; this.minimapV = sim.mV;
+    }
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(this.minimapBase, 0, 0, size, size);
+    const k = size / N;
+    for (const b of sim.B.values()) {
+      ctx.fillStyle = '#' + TEAM_COLORS[b.team].toString(16).padStart(6, '0');
+      const d = BUILDINGS[b.type].fp;
+      ctx.fillRect(b.x * k, b.z * k, Math.max(1.8, d[0] * k), Math.max(1.8, d[1] * k));
+    }
+    for (const u of sim.U.values()) {
+      if (u.mode === 'dead') continue;
+      if (UNITS[u.type].role === 'civil' && u.team !== 0) continue;
+      ctx.fillStyle = u.team === 0 ? '#a8e8ff' : '#' + TEAM_COLORS[u.team].toString(16).padStart(6, '0');
+      ctx.fillRect(u.x * k - 1, u.z * k - 1, 2.2, 2.2);
+    }
+    // Pulsing red attack alert radar rings!
+    for (const mp of this.mapPings) {
+      const ph = (mp.t * 1.6) % 1;
+      ctx.strokeStyle = `rgba(255, 82, 82, ${1 - ph})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(mp.x * k, mp.z * k, 2 + ph * 14, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    // Camera view trapezoid
+    ctx.strokeStyle = 'rgba(255,245,210,0.92)';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+    let started = false;
+    for (const [cx, cy] of corners) {
+      const g = this.groundAtNdc(cx, cy);
+      if (!g) continue;
+      const px = Math.max(0, Math.min(size, g.x * k)), pz = Math.max(0, Math.min(size, g.z * k));
+      if (!started) { ctx.moveTo(px, pz); started = true; } else ctx.lineTo(px, pz);
+    }
+    ctx.closePath();
+    ctx.stroke();
+  }
+
+  groundAtNdc(nx: number, ny: number) {
+    const r = this.canvas.getBoundingClientRect();
+    return this.groundAt(r.left + ((nx + 1) / 2) * r.width, r.top + ((1 - ny) / 2) * r.height);
+  }
+  dispose() {
+    this.unsub?.();
+    this.renderer.dispose();
+  }
+}
+
+function mergeMany(list: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  let vc = 0, ic = 0;
+  for (const g of list) { vc += g.getAttribute('position').count; ic += g.index ? g.index.count : g.getAttribute('position').count; }
+  const pos = new Float32Array(vc * 3), nrm = new Float32Array(vc * 3), hasCol = !!list[0].getAttribute('color');
+  const col = hasCol ? new Float32Array(vc * 3) : null;
+  const idx = new Uint32Array(ic);
+  let vo = 0, io = 0;
+  for (const g of list) {
+    const p = g.getAttribute('position'), n = g.getAttribute('normal'), c = g.getAttribute('color');
+    pos.set(p.array as Float32Array, vo * 3);
+    if (n) nrm.set(n.array as Float32Array, vo * 3);
+    if (col && c) col.set(c.array as Float32Array, vo * 3);
+    if (g.index) {
+      const a = g.index.array;
+      for (let i = 0; i < a.length; i++) idx[io++] = a[i] + vo;
+    } else {
+      for (let i = 0; i < p.count; i++) idx[io++] = i + vo;
+    }
+    vo += p.count;
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  if (col) out.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  out.setIndex(new THREE.BufferAttribute(idx, 1));
+  return out;
+}
+
+export type { Building };
