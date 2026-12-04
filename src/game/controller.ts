@@ -51,6 +51,7 @@ export interface UIState {
   activeModel: string;
   lastApiError: string;
   kingTyping: boolean;
+  sessionDecrees: number;
   suggestedPrompts: { label: string; text: string; tag: 'player' | 'king' | 'logic' }[];
   subtitle: SubtitleItem | null;
   toast: { text: string; kind: 'ok' | 'err' | 'info' } | null;
@@ -88,6 +89,9 @@ export class Controller {
   private pinchDist = 0;
   private pinchAng = 0;
   private userOrbitPauseT = 0;
+  private savedCam: null | { tx: number; tz: number; dist: number; pit: number; az: number } = null;
+  private pendingFocusOnResume: null | { x: number; z: number } = null;
+  private sessionDecrees = 0;
   private toast: UIState['toast'] = null;
   private toastT = 0;
   private subtitle: SubtitleItem | null = null;
@@ -204,6 +208,10 @@ export class Controller {
     });
     const sim = Sim.create({ seed: s, size: 76, enemies: 0, diff: 1 });
     this.paused = false;
+    this.chatOpen = false;
+    this.savedCam = null;
+    this.pendingFocusOnResume = null;
+    this.sessionDecrees = 0;
     this.speed = 1;
     this.pulseT = 4.0;
     this.proactiveT = 80;
@@ -240,24 +248,95 @@ export class Controller {
   }
 
   focusPoint(x: number, z: number, zoom = 20) {
+    if (this.chatOpen) {
+      // Genshin-style: close dialogue, resume world, and glide straight to the new landmark!
+      this.setChatOpen(false, { x, z, zoom });
+      return;
+    }
     if (!this.engine) return;
     this.engine.setView(x, z);
     this.engine.tdist = Math.min(this.engine.tdist, zoom);
     this.userOrbitPauseT = 8;
   }
 
-  setChatOpen(open: boolean) {
+  /**
+   * Genshin Impact–style Royal Audience transition:
+   * - Opening: pauses the living simulation & smoothly glides into a regal close-up of the King.
+   * - Closing: restores the previous camera (or focuses newly decreed construction) & resumes world!
+   */
+  setChatOpen(open: boolean, resumeFocus?: { x: number; z: number; zoom?: number }) {
+    if (this.chatOpen === open && !resumeFocus) return;
     this.chatOpen = open;
+    this.dragging = null;
+    this.touches.clear();
+    this.keys.clear();
+
     if (open) {
+      this.audio.init();
+      this.audio.play('click', 0.35);
       this.brain.markRead();
       this.hideHud = false;
-      saveBrainState(this.sim.map.seed, this.brain.toJSON());
+      this.subtitle = null;
+      this.subtitleT = 0;
+      this.sessionDecrees = 0;
+      this.pendingFocusOnResume = null;
+
+      if (this.engine && this.sim) {
+        this.savedCam = {
+          tx: this.engine.ttx,
+          tz: this.engine.ttz,
+          dist: this.engine.tdist,
+          pit: this.engine.tpit,
+          az: this.engine.taz,
+        };
+        this.engine.showBubbles = false;
+        // Glide camera into a warm low-angle close-up on the King / Keep courtyard!
+        const king = [...this.sim.U.values()].find((u) => u.team === 0 && u.type === 'king' && u.mode !== 'dead');
+        const k = this.sim.keepOf(0);
+        const kx = king ? king.x : k ? k.x + 1.5 : this.sim.N * 0.5;
+        const kz = king ? king.z : k ? k.z + 3.0 : this.sim.N * 0.5;
+        this.engine.setView(kx, kz);
+        this.engine.tdist = 13.5;
+        this.engine.tpit = 0.45;
+        saveBrainState(this.sim.map.seed, this.brain.toJSON());
+      }
+    } else {
+      const decrees = this.sessionDecrees;
+      const target = resumeFocus ?? (this.pendingFocusOnResume ? { ...this.pendingFocusOnResume, zoom: 22 } : null);
+      this.sessionDecrees = 0;
+      this.pendingFocusOnResume = null;
+
+      if (this.engine) {
+        this.engine.showBubbles = this.settings.showBubbles;
+        if (target) {
+          this.engine.setView(target.x, target.z);
+          this.engine.tdist = target.zoom ?? 22;
+          this.engine.tpit = this.savedCam?.pit ?? 0.66;
+          this.userOrbitPauseT = 8;
+        } else if (this.savedCam) {
+          this.engine.setView(this.savedCam.tx, this.savedCam.tz);
+          this.engine.tdist = this.savedCam.dist;
+          this.engine.tpit = this.savedCam.pit;
+          this.engine.taz = this.savedCam.az;
+        }
+        this.savedCam = null;
+      }
+      if (decrees > 0) {
+        this.notify(
+          decrees === 1 ? '👑 فرمان صادر شد — ادامه قلمرو' : `👑 ${decrees} فرمان در قلمرو اجرا شد`,
+          'ok',
+        );
+      }
     }
     this.pushUI();
   }
 
   toggleChat() { this.setChatOpen(!this.chatOpen); }
-  toggleHud() { this.hideHud = !this.hideHud; if (this.hideHud) this.chatOpen = false; this.pushUI(); }
+  toggleHud() {
+    this.hideHud = !this.hideHud;
+    if (this.hideHud && this.chatOpen) this.setChatOpen(false);
+    else this.pushUI();
+  }
   setSpeed(s: number) { this.speed = s; this.paused = false; this.pushUI(); }
   togglePause() { this.paused = !this.paused; this.pushUI(); }
 
@@ -274,7 +353,7 @@ export class Controller {
     if (this.engine) {
       if (patch.quality) this.engine.applyQuality(QUALITY[this.settings.quality] || QUALITY.high);
       if (patch.showFloats !== undefined) this.engine.showFloats = this.settings.showFloats;
-      if (patch.showBubbles !== undefined) this.engine.showBubbles = this.settings.showBubbles;
+      if (patch.showBubbles !== undefined) this.engine.showBubbles = this.settings.showBubbles && !this.chatOpen;
       if (patch.todMode) this.applyTodMode(this.settings.todMode);
     }
     if (
@@ -317,26 +396,31 @@ export class Controller {
     if (!clean || this.kingTyping || !this.sim) return;
     this.audio.init();
     this.lastChatReal = performance.now();
+    // Show player's own message IMMEDIATELY (0ms latency) before awaiting API response!
+    this.brain.pushPlayerMessage(clean, this.sim.time);
+    saveBrainState(this.sim.map.seed, this.brain.toJSON());
     this.kingTyping = true;
     this.pushUI();
 
     try {
       const snap = getKingdomSnapshot(this.sim);
-      const result = await this.brain.sendPlayerMessage(clean, snap, this.sim.time);
+      const result = await this.brain.sendPlayerMessage(clean, snap, this.sim.time, true);
       if (this.destroyed) return;
 
       // Execute every approved / compromised decree directly in the real 3D simulation!
       const executed: ExecutedAction[] = [];
       for (const act of result.actions) {
-        executed.push(executeKingdomAction(this.sim, act));
+        const ex = executeKingdomAction(this.sim, act);
+        executed.push(ex);
+        if (ex.ok) this.sessionDecrees++;
       }
 
       this.brain.recordKingReply(result, executed, this.sim.time, this.chatOpen);
       saveBrainState(this.sim.map.seed, this.brain.toJSON());
 
-      // Pop King's 3D speech bubble & nearby citizen reaction bubbles!
+      // Queue King's 3D speech bubble & nearby citizen reactions (visible upon resuming!)
       if (result.kingBubble) {
-        this.spawnKingBubble(result.kingBubble, 8.5, !this.chatOpen);
+        this.spawnKingBubble(result.kingBubble, 9.0, !this.chatOpen);
       }
       if (result.citizens.length) {
         this.spawnCitizenBubbles(result.citizens);
@@ -347,11 +431,15 @@ export class Controller {
       else if (result.verdict === 'COMPROMISE') this.audio.play('order', 0.5);
       else if (result.verdict === 'VETOED') this.audio.play('warn', 0.35);
 
-      // Gentle camera peek if a single iconic action got placed while chat is open
+      // Remember newest constructed landmark so camera can glide to it when resuming!
       const firstFocus = executed.find((x) => x.focusX !== undefined && x.focusZ !== undefined);
       if (firstFocus && firstFocus.focusX !== undefined && firstFocus.focusZ !== undefined) {
-        this.engine.setView(firstFocus.focusX, firstFocus.focusZ);
-        this.userOrbitPauseT = 10;
+        if (this.chatOpen) {
+          this.pendingFocusOnResume = { x: firstFocus.focusX, z: firstFocus.focusZ };
+        } else {
+          this.engine.setView(firstFocus.focusX, firstFocus.focusZ);
+          this.userOrbitPauseT = 10;
+        }
       }
     } finally {
       this.kingTyping = false;
@@ -529,7 +617,7 @@ export class Controller {
         if (this.chatOpen) { this.setChatOpen(false); return; }
         if (this.hideHud) { this.hideHud = false; this.pushUI(); return; }
       }
-      if (this.isTypingInInput(e)) return;
+      if (this.isTypingInInput(e) || this.chatOpen) return;
       const code = e.code;
       this.keys.add(code);
       if (code === 'Space') { e.preventDefault(); this.togglePause(); }
@@ -561,27 +649,34 @@ export class Controller {
       this.fpsN = 0;
     }
 
-    // Keyboard camera pan/rotate
-    let fx = 0, fz = 0;
-    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) fx -= 1;
-    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) fx += 1;
-    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) fz -= 1;
-    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) fz += 1;
-    if (fx || fz) {
-      this.engine.panKeys(fx, fz, dt);
-      this.userOrbitPauseT = 10;
-    }
-    if (this.keys.has('KeyQ')) { this.engine.rotate(-dt * 1.15); this.userOrbitPauseT = 10; }
-    if (this.keys.has('KeyE')) { this.engine.rotate(dt * 1.15); this.userOrbitPauseT = 10; }
-
-    // Graceful cinema auto-orbit when user isn't actively dragging
-    if (this.userOrbitPauseT > 0) this.userOrbitPauseT = Math.max(0, this.userOrbitPauseT - dt);
-    if (this.settings.autoOrbit && this.userOrbitPauseT <= 0 && !this.dragging && this.touches.size === 0) {
-      this.engine.orbitStep(dt, 0.048);
+    // Keyboard camera pan/rotate (disabled inside Royal Audience dialogue screen)
+    if (!this.chatOpen) {
+      let fx = 0, fz = 0;
+      if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) fx -= 1;
+      if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) fx += 1;
+      if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) fz -= 1;
+      if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) fz += 1;
+      if (fx || fz) {
+        this.engine.panKeys(fx, fz, dt);
+        this.userOrbitPauseT = 10;
+      }
+      if (this.keys.has('KeyQ')) { this.engine.rotate(-dt * 1.15); this.userOrbitPauseT = 10; }
+      if (this.keys.has('KeyE')) { this.engine.rotate(dt * 1.15); this.userOrbitPauseT = 10; }
     }
 
-    // Fixed-step living kingdom simulation
-    if (this.sim && !this.paused) {
+    // Graceful cinema auto-orbit (whisper-slow breathing drift around King during Royal Audience!)
+    if (this.chatOpen) {
+      this.engine.orbitStep(dt, 0.016);
+    } else {
+      if (this.userOrbitPauseT > 0) this.userOrbitPauseT = Math.max(0, this.userOrbitPauseT - dt);
+      if (this.settings.autoOrbit && this.userOrbitPauseT <= 0 && !this.dragging && this.touches.size === 0) {
+        this.engine.orbitStep(dt, 0.048);
+      }
+    }
+
+    // Fixed-step living kingdom simulation (auto-paused while conversing in Royal Audience!)
+    const simPaused = this.paused || this.chatOpen;
+    if (this.sim && !simPaused) {
       const prevTod = this.sim.tod;
       this.acc += dt * this.speed;
       const STEP = 0.05;
@@ -666,6 +761,7 @@ export class Controller {
       activeModel: this.brain.activeModel,
       lastApiError: this.brain.lastError,
       kingTyping: this.kingTyping,
+      sessionDecrees: this.sessionDecrees,
       suggestedPrompts: snap ? this.brain.getSuggestedPrompts(snap) : [],
       subtitle: this.subtitle,
       toast: this.toast,
