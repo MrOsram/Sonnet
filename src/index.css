@@ -126,3 +126,11 @@
 .pulse-gold {
   animation: pulseGold 2s ease-in-out infinite;
 }
+
+@keyframes audienceIn {
+  0% { opacity: 0; transform: scale(1.018); }
+  100% { opacity: 1; transform: scale(1); }
+}
+.animate-audience-in {
+  animation: audienceIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}

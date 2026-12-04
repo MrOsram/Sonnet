@@ -996,8 +996,8 @@ export class KingBrain {
     return null;
   }
 
-  /** Send a player proposal, question, or counter-argument to the AI King. */
-  async sendPlayerMessage(text: string, snap: KingdomSnapshot, simTime: number): Promise<BrainReplyResult> {
+  /** Immediately append the player's outgoing message so UI renders it at 0ms latency. */
+  pushPlayerMessage(text: string, simTime: number): ChatMessage {
     const clean = text.trim();
     const playerMsg: ChatMessage = {
       id: `p-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1007,6 +1007,15 @@ export class KingBrain {
     };
     this.messages.push(playerMsg);
     if (this.messages.length > 60) this.messages.shift();
+    return playerMsg;
+  }
+
+  /** Send a player proposal, question, or counter-argument to the AI King. */
+  async sendPlayerMessage(text: string, snap: KingdomSnapshot, simTime: number, alreadyAppended = false): Promise<BrainReplyResult> {
+    const clean = text.trim();
+    if (!alreadyAppended) {
+      this.pushPlayerMessage(clean, simTime);
+    }
 
     this.apiMode = 'thinking';
     const history = this.messages

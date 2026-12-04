@@ -107,8 +107,8 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
         </button>
       )}
 
-      {/* ── ULTRA-MINIMAL TOP-LEFT VIEWER CONTROLS (3 subtle translucent icons) ── */}
-      {ui?.phase === 'playing' && !ui.hideHud && (
+      {/* ── ULTRA-MINIMAL TOP-LEFT VIEWER CONTROLS (3 subtle translucent icons, hidden inside Royal Audience) ── */}
+      {ui?.phase === 'playing' && !ui.hideHud && !ui.chatOpen && (
         <div
           className="fixed top-3 left-3 z-20 flex items-center gap-1.5"
           style={{ marginTop: 'env(safe-area-inset-top, 0px)', marginLeft: 'env(safe-area-inset-left, 0px)' }}
@@ -155,7 +155,7 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
       )}
 
       {/* ── Collapsible Minimalist Settings Popover (never blocks play!) ── */}
-      {ui?.phase === 'playing' && !ui.hideHud && menuOpen && (
+      {ui?.phase === 'playing' && !ui.hideHud && !ui.chatOpen && menuOpen && (
         <>
           <div className="fixed inset-0 z-20" onClick={() => setMenuOpen(false)} />
           <div
@@ -461,7 +461,7 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
         >
           <button
             type="button"
-            onClick={() => c?.setChatOpen(true)}
+            onClick={() => { setMenuOpen(false); c?.setChatOpen(true); }}
             className="group relative flex items-center gap-2 px-4 py-2.5 rounded-2xl font-bold text-[12.5px] text-amber-50
               backdrop-blur-md border border-amber-300/55 hover:border-amber-200 transition-all duration-200
               hover:scale-[1.03] active:scale-[0.98] cursor-pointer shadow-[0_8px_30px_rgba(0,0,0,0.52)]"
@@ -496,13 +496,14 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
         </div>
       )}
 
-      {/* ── Professional Slide-Over Royal AI Chat Drawer ── */}
+      {/* ── Full-Screen Genshin-Style Royal Audience Dialogue (auto-pauses world & keyboard-safe!) ── */}
       {ui?.phase === 'playing' && (
         <KingChat
           ui={ui}
-          onClose={() => c?.setChatOpen(false)}
+          isFs={fs}
+          onToggleFs={toggleFs}
+          onResume={() => c?.setChatOpen(false)}
           onSend={(txt) => c?.sendChat(txt)}
-          onFocusKing={() => c?.focusKing()}
           onFocusPoint={(x, z) => c?.focusPoint(x, z)}
         />
       )}

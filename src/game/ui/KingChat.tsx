@@ -1,41 +1,50 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { buildingIconUrl } from '../data';
 import type { UIState } from '../controller';
 import type { ChatMessage, Verdict } from '../brain';
 
 interface Props {
   ui: UIState;
-  onClose: () => void;
+  isFs: boolean;
+  onToggleFs: () => void;
+  onResume: () => void;
   onSend: (text: string) => void;
-  onFocusKing: () => void;
   onFocusPoint: (x: number, z: number) => void;
+}
+
+interface ViewportBox {
+  top: number;
+  left: number;
+  width: number;
+  height: number;
+  kbOpen: boolean;
 }
 
 const VERDICT_META: Record<Verdict, { label: string; icon: string; cls: string }> = {
   APPROVED: {
     label: 'تأیید و اجرا شد',
     icon: '✓',
-    cls: 'bg-emerald-500/18 text-emerald-200 border-emerald-400/45',
+    cls: 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50',
   },
   VETOED: {
     label: 'وتو شد',
     icon: '⛔',
-    cls: 'bg-rose-600/22 text-rose-200 border-rose-400/55',
+    cls: 'bg-rose-600/25 text-rose-200 border-rose-400/60',
   },
   COMPROMISE: {
     label: 'توافق و سازش',
     icon: '⚖️',
-    cls: 'bg-amber-500/20 text-amber-200 border-amber-400/50',
+    cls: 'bg-amber-500/22 text-amber-200 border-amber-400/55',
   },
   DISCUSS: {
-    label: 'گفتگو و مشورت',
+    label: 'مشورت دربار',
     icon: '💬',
-    cls: 'bg-stone-500/20 text-stone-200 border-stone-400/35',
+    cls: 'bg-stone-500/22 text-stone-200 border-stone-400/35',
   },
   PROACTIVE: {
-    label: 'پیام دربار',
+    label: 'پیام پادشاه',
     icon: '📜',
-    cls: 'bg-amber-400/15 text-amber-100 border-amber-300/35',
+    cls: 'bg-amber-400/16 text-amber-100 border-amber-300/40',
   },
 };
 
@@ -45,38 +54,179 @@ function fmtClock(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-export const KingChat: React.FC<Props> = ({ ui, onClose, onSend, onFocusKing, onFocusPoint }) => {
+function isFinePointerDesktop(): boolean {
+  if (typeof window === 'undefined') return true;
+  return window.matchMedia?.('(pointer: fine)').matches && window.innerHeight >= 520;
+}
+
+function currentOrientation(): 'L' | 'P' {
+  if (typeof window === 'undefined') return 'L';
+  const ot = window.screen?.orientation?.type;
+  if (ot) return ot.startsWith('landscape') ? 'L' : 'P';
+  if (window.screen?.width && window.screen?.height) {
+    return window.screen.width >= window.screen.height ? 'L' : 'P';
+  }
+  return window.innerWidth >= window.innerHeight ? 'L' : 'P';
+}
+
+/**
+ * Tracks exact live `window.visualViewport` bounds so the Royal Audience screen
+ * ALWAYS fits cleanly above Android/iOS soft keyboards — even in tight phone landscape!
+ */
+function useVisualViewport(active: boolean, inputFocused: boolean): ViewportBox {
+  const baseHRef = useRef<{ ori: 'L' | 'P'; h: number }>({
+    ori: currentOrientation(),
+    h: typeof window !== 'undefined' ? Math.max(window.innerHeight, window.visualViewport?.height ?? 0) : 720,
+  });
+
+  const measure = useCallback((): ViewportBox => {
+    if (typeof window === 'undefined') {
+      return { top: 0, left: 0, width: 1280, height: 720, kbOpen: false };
+    }
+    const vv = window.visualViewport;
+    const width = Math.round(vv?.width ?? window.innerWidth);
+    const height = Math.round(vv?.height ?? window.innerHeight);
+    const top = Math.max(0, Math.round(vv?.offsetTop ?? 0));
+    const left = Math.max(0, Math.round(vv?.offsetLeft ?? 0));
+    const ori = currentOrientation();
+
+    if (baseHRef.current.ori !== ori) {
+      baseHRef.current = { ori, h: Math.max(height, window.innerHeight) };
+    } else if (!inputFocused && height > baseHRef.current.h * 0.92) {
+      baseHRef.current.h = Math.max(baseHRef.current.h, height, window.innerHeight);
+    }
+
+    const drop = baseHRef.current.h - height;
+    const screenShort = ori === 'L' ? height < 290 : height < 460;
+    const kbOpen =
+      drop > 90 ||
+      (window.innerHeight - height > 85) ||
+      (inputFocused && !isFinePointerDesktop() && screenShort);
+
+    return { top, left, width, height, kbOpen };
+  }, [inputFocused]);
+
+  const [box, setBox] = useState<ViewportBox>(measure);
+
+  useEffect(() => {
+    if (!active) return;
+    const update = () => {
+      // Prevent iOS Safari / Android Chrome from drifting document scroll behind overlay
+      if (window.scrollY !== 0) window.scrollTo(0, 0);
+      setBox(measure());
+    };
+    update();
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', update);
+    vv?.addEventListener('scroll', update);
+    window.addEventListener('resize', update);
+    window.addEventListener('orientationchange', update);
+    const t1 = window.setTimeout(update, 140);
+    const t2 = window.setTimeout(update, 320);
+    return () => {
+      vv?.removeEventListener('resize', update);
+      vv?.removeEventListener('scroll', update);
+      window.removeEventListener('resize', update);
+      window.removeEventListener('orientationchange', update);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [active, measure]);
+
+  return box;
+}
+
+export const KingChat: React.FC<Props> = ({
+  ui,
+  isFs,
+  onToggleFs,
+  onResume,
+  onSend,
+  onFocusPoint,
+}) => {
   const [draft, setDraft] = useState('');
-  const [showCharter, setShowCharter] = useState(false);
+  const [inputFocused, setInputFocused] = useState(false);
+  const [infoTab, setInfoTab] = useState<null | 'stats' | 'charter'>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const vp = useVisualViewport(ui.chatOpen, inputFocused);
 
-  useEffect(() => {
-    if (ui.chatOpen && listRef.current) {
-      listRef.current.scrollTop = listRef.current.scrollHeight;
+  const scrollToBottom = useCallback((instant = false) => {
+    const el = listRef.current;
+    if (!el) return;
+    if (instant) {
+      el.scrollTop = el.scrollHeight;
+    } else {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
     }
-  }, [ui.chatOpen, ui.messages.length, ui.kingTyping]);
+  }, []);
 
+  // Auto-scroll smoothly whenever messages arrive, King thinks, or keyboard resizes viewport!
+  useEffect(() => {
+    if (!ui.chatOpen) return;
+    const raf = requestAnimationFrame(() => scrollToBottom(vp.kbOpen));
+    const t1 = window.setTimeout(() => scrollToBottom(true), 120);
+    const t2 = window.setTimeout(() => scrollToBottom(true), 280);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [ui.chatOpen, ui.messages.length, ui.kingTyping, vp.height, vp.kbOpen, inputFocused, scrollToBottom]);
+
+  // Only auto-focus composer on desktop with hardware keyboard (NEVER slam open mobile soft keyboard on enter!)
   useEffect(() => {
     if (ui.chatOpen) {
-      const t = setTimeout(() => inputRef.current?.focus(), 140);
-      return () => clearTimeout(t);
+      setInfoTab(null);
+      if (isFinePointerDesktop()) {
+        const t = window.setTimeout(() => inputRef.current?.focus(), 160);
+        return () => window.clearTimeout(t);
+      }
+    } else {
+      inputRef.current?.blur();
+      setInputFocused(false);
     }
   }, [ui.chatOpen]);
+
+  if (!ui.chatOpen) return null;
+
+  const isCompactKb = vp.kbOpen || vp.height < 285;
+  const isUltraTight = isCompactKb && vp.height < 210;
+  const showSideRail = !isCompactKb && vp.width >= 640 && vp.height >= 310;
+  const isTightLandscape = !isCompactKb && vp.height < 440;
 
   const submit = () => {
     const clean = draft.trim();
     if (!clean || ui.kingTyping) return;
     setDraft('');
+    // Reset textarea height cleanly
+    if (inputRef.current) inputRef.current.style.height = 'auto';
     onSend(clean);
+    // On mobile/touch soft keyboard, dismiss keyboard on Send so the player immediately sees
+    // BOTH their own message and the King's full reply & verdict across the entire screen!
+    if (!isFinePointerDesktop() || vp.kbOpen) {
+      inputRef.current?.blur();
+      setInputFocused(false);
+    }
+    requestAnimationFrame(() => scrollToBottom(true));
+  };
+
+  const dismissKeyboard = () => {
+    inputRef.current?.blur();
+    setInputFocused(false);
   };
 
   const snap = ui.snap;
-  const moodEmoji =
-    ui.mood === 'خوشحال' || ui.mood === 'خشنود' ? '☀️' :
-    ui.mood === 'مقتدر' ? '⚔️' :
-    ui.mood === 'نگران' ? '🌧' :
-    ui.mood === 'مشتاق' ? '✨' : '🕯';
+  const moodMeta =
+    ui.mood === 'خوشحال' || ui.mood === 'خشنود'
+      ? { emoji: '☀️', glow: 'from-amber-400/35 via-yellow-500/15 to-transparent', ring: 'border-amber-300/70' }
+      : ui.mood === 'مقتدر'
+        ? { emoji: '⚔️', glow: 'from-rose-500/30 via-amber-500/15 to-transparent', ring: 'border-rose-300/65' }
+        : ui.mood === 'نگران'
+          ? { emoji: '🌧', glow: 'from-sky-400/25 via-stone-500/15 to-transparent', ring: 'border-sky-300/55' }
+          : ui.mood === 'مشتاق'
+            ? { emoji: '✨', glow: 'from-emerald-400/30 via-amber-400/15 to-transparent', ring: 'border-emerald-300/65' }
+            : { emoji: '🕯', glow: 'from-amber-500/25 via-stone-600/15 to-transparent', ring: 'border-amber-400/55' };
 
   const statusColor =
     ui.apiMode === 'thinking' ? 'bg-amber-400 animate-pulse' :
@@ -88,254 +238,490 @@ export const KingChat: React.FC<Props> = ({ ui, onClose, onSend, onFocusKing, on
     ui.apiMode === 'live' ? ui.activeModel :
     ui.apiMode === 'fallback' ? 'شورای داخلی' : ui.settings.aiModel;
 
+  const resumeLabel =
+    ui.sessionDecrees > 0
+      ? `ادامه و اجرا (${ui.sessionDecrees})`
+      : 'ادامه بازی';
+
   return (
-    <aside
+    <section
       dir="rtl"
-      aria-label="گفتگو با پادشاه"
-      className={`fixed top-0 right-0 bottom-0 z-30 flex flex-col w-full max-w-[430px] sm:w-[400px] md:w-[430px]
-        transition-transform duration-300 ease-out select-text
-        ${ui.chatOpen ? 'translate-x-0 pointer-events-auto' : 'translate-x-full pointer-events-none'}`}
+      role="dialog"
+      aria-modal="true"
+      aria-label="تالار بارعام و گفتگو با سلطان فرهاد شاه"
+      onMouseDown={(e) => e.stopPropagation()}
+      onWheel={(e) => e.stopPropagation()}
+      className="fixed z-40 flex flex-col overflow-hidden select-text animate-audience-in"
       style={{
-        background: 'linear-gradient(180deg, rgba(20, 14, 9, 0.94) 0%, rgba(14, 10, 7, 0.96) 100%)',
-        backdropFilter: 'blur(20px)',
-        WebkitBackdropFilter: 'blur(20px)',
-        borderLeft: '1px solid rgba(232, 185, 92, 0.28)',
-        boxShadow: '-18px 0 54px rgba(0, 0, 0, 0.62)',
-        paddingTop: 'env(safe-area-inset-top, 0px)',
-        paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+        top: `${vp.top}px`,
+        left: `${vp.left}px`,
+        width: `${vp.width}px`,
+        height: `${vp.height}px`,
+        background: isCompactKb
+          ? 'rgba(14, 10, 7, 0.94)'
+          : 'radial-gradient(ellipse at 50% 25%, rgba(28, 19, 10, 0.62) 0%, rgba(14, 10, 7, 0.84) 58%, rgba(8, 5, 3, 0.94) 100%)',
+        backdropFilter: isCompactKb ? 'blur(10px)' : 'blur(5px)',
+        WebkitBackdropFilter: isCompactKb ? 'blur(10px)' : 'blur(5px)',
+        paddingTop: isCompactKb ? '0px' : 'env(safe-area-inset-top, 0px)',
+        paddingBottom: isCompactKb ? '0px' : 'env(safe-area-inset-bottom, 0px)',
+        paddingLeft: 'env(safe-area-inset-left, 0px)',
         paddingRight: 'env(safe-area-inset-right, 0px)',
       }}
     >
-      {/* ── Regal Header ── */}
-      <div className="px-4 py-3 border-b border-amber-400/20 flex items-center justify-between gap-2 shrink-0 bg-gradient-to-l from-amber-500/12 via-transparent to-transparent">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="relative w-10 h-10 rounded-full flex items-center justify-center shrink-0 border border-amber-300/60 bg-gradient-to-br from-amber-500/35 to-amber-950/80 shadow-[0_0_18px_rgba(245,196,81,0.28)]">
-            <span className="text-xl leading-none">👑</span>
-            <span className={`absolute -bottom-0.5 -left-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-[#140e09] ${statusColor}`} title={ui.lastApiError || statusText} />
+      {/* Subtle Genshin-style antique gold letterbox hairline on top (hidden while keyboard open) */}
+      {!isCompactKb && (
+        <div
+          className="h-[2px] w-full shrink-0 pointer-events-none"
+          style={{
+            background: 'linear-gradient(90deg, transparent 0%, rgba(245, 196, 81, 0.65) 25%, rgba(254, 240, 184, 0.9) 50%, rgba(245, 196, 81, 0.65) 75%, transparent 100%)',
+          }}
+        />
+      )}
+
+      {/* ═══════════════════ TOP BAR (auto-collapses to 34px when keyboard is open!) ═══════════════════ */}
+      <header
+        className={`shrink-0 border-b border-amber-300/20 bg-black/45 flex items-center justify-between gap-2 ${
+          isUltraTight ? 'h-[30px] px-2' : isCompactKb ? 'h-[36px] px-2.5' : isTightLandscape ? 'h-[44px] px-3.5' : 'h-[54px] px-4 sm:px-6'
+        }`}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="relative flex items-center justify-center shrink-0">
+            <span className={isCompactKb ? 'text-sm leading-none' : 'text-xl leading-none'}>👑</span>
+            <span
+              className={`absolute -bottom-0.5 -left-0.5 w-2 h-2 rounded-full ring-2 ring-[#120c07] ${statusColor}`}
+              title={ui.lastApiError || statusText}
+            />
           </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
-              <h2 className="font-bold text-amber-100 text-[14.5px] truncate">سلطان فرهاد شاه</h2>
-              <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-amber-400/12 border border-amber-400/25 text-amber-200/90 shrink-0">
-                {moodEmoji} {ui.mood}
+          <div className="flex items-center gap-1.5 min-w-0">
+            <h2 className={`font-extrabold text-amber-100 truncate ${isCompactKb ? 'text-[12px]' : 'text-[14px] sm:text-[15.5px]'}`}>
+              سلطان فرهاد شاه
+            </h2>
+            {!isCompactKb && (
+              <span className="hidden xs:inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-amber-400/12 border border-amber-300/30 text-amber-200/95 shrink-0">
+                <span>⏸</span>
+                <span>مکث</span>
               </span>
-            </div>
-            <div className="flex items-center gap-2 text-[10.5px] text-stone-400 mt-0.5">
-              <span className="truncate font-mono opacity-85" dir="ltr">{statusText}</span>
-              <span className="text-stone-600">•</span>
-              <span className="text-amber-300/80 truncate">{snap?.eraName || 'قلمرو خورشید'}</span>
-            </div>
+            )}
+            {ui.pendingVeto && isCompactKb && (
+              <span className="text-[9.5px] px-1.5 py-0.5 rounded-full bg-rose-600/35 border border-rose-400/55 text-rose-100 truncate max-w-[140px]">
+                ⛔ {ui.pendingVeto.topic}
+              </span>
+            )}
+            {!isCompactKb && (
+              <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/6 border border-white/12 text-amber-100/85 shrink-0">
+                {moodMeta.emoji} {ui.mood}
+              </span>
+            )}
+            {!isCompactKb && (
+              <span className="hidden md:inline-block text-[10px] text-stone-400 font-mono opacity-80 truncate" dir="ltr">
+                • {statusText}
+              </span>
+            )}
           </div>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={onFocusKing}
-            title="نمایش پادشاه در نقشه (K)"
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-sm bg-amber-400/10 hover:bg-amber-400/22 border border-amber-400/25 text-amber-200 transition cursor-pointer"
-          >
-            🎯
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowCharter((v) => !v)}
-            title="میثاق دوقدرتی (توازن قدرت)"
-            className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm border transition cursor-pointer ${
-              showCharter
-                ? 'bg-amber-400/25 border-amber-300/60 text-amber-100'
-                : 'bg-white/5 hover:bg-white/12 border-white/12 text-stone-300'
-            }`}
-          >
-            ⚖️
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            title="بستن گفتگو (Esc)"
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-sm bg-white/5 hover:bg-rose-500/20 border border-white/12 hover:border-rose-400/40 text-stone-300 hover:text-rose-200 transition cursor-pointer"
-          >
-            ✕
-          </button>
-        </div>
-      </div>
-
-      {/* ── Respect & Verdict Telemetry Bar ── */}
-      <div className="px-4 py-2 border-b border-white/8 bg-black/25 shrink-0">
-        <div className="flex items-center justify-between text-[11px] mb-1">
-          <span className="text-stone-300">
-            نفوذ و احترام شما: <strong className="text-amber-300">{ui.respect}٪</strong>
-          </span>
-          <div className="flex items-center gap-2 text-[10px]">
-            <span className="text-emerald-300/90" title="فرمان‌های تأییدشده">✓ {ui.approvedCount}</span>
-            <span className="text-rose-300/90" title="فرمان‌های وتوشده">⛔ {ui.vetoedCount}</span>
-            <span className="text-amber-300/90" title="وتوهای شکسته‌شده با منطق">🔥 {ui.overturnedCount}</span>
-          </div>
-        </div>
-        <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
-          <div
-            className="h-full rounded-full transition-all duration-500"
-            style={{
-              width: `${ui.respect}%`,
-              background: ui.respect >= 65
-                ? 'linear-gradient(90deg, #34d399, #fbbf24)'
-                : ui.respect >= 40
-                  ? 'linear-gradient(90deg, #d97706, #fde047)'
-                  : 'linear-gradient(90deg, #e11d48, #f59e0b)',
-            }}
-          />
-        </div>
-
-        {/* Collapsible Dual-Authority Charter */}
-        {showCharter && (
-          <div className="mt-2.5 grid grid-cols-2 gap-2 text-[10.5px] leading-relaxed">
-            <div className="p-2 rounded-lg bg-sky-500/10 border border-sky-400/25 text-sky-100">
-              <div className="font-bold text-sky-300 mb-0.5">🛡️ قدرت شما (~۵۰٪)</div>
-              سرباز و سپاه، رژه، دیوار و برج، معادن، مزارع، بازار و تجارت، گسترش مرز
-            </div>
-            <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-400/25 text-amber-100">
-              <div className="font-bold text-amber-300 mb-0.5">👑 وتوی پادشاه (~۵۰٪)</div>
-              مالیات، جیره غذایی، جشن سلطنتی، کلیسا و باغ و شکوه — با <b>منطق</b> قانعش کنید!
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* ── Live Kingdom Numbers Micro-Strip (reference while negotiating!) ── */}
-      {snap && (
-        <div className="px-3 py-1.5 border-b border-white/8 bg-[#1a120a]/70 flex items-center justify-between gap-1 text-[10.5px] text-stone-200 overflow-x-auto no-scrollbar shrink-0">
-          <span className="whitespace-nowrap px-1" title="طلا">🪙 {snap.gold}</span>
-          <span className="whitespace-nowrap px-1" title="چوب">🪵 {snap.wood}</span>
-          <span className="whitespace-nowrap px-1" title="سنگ">🪨 {snap.stone}</span>
-          <span className="whitespace-nowrap px-1" title="غذا">🍞 {snap.food}</span>
-          <span className="whitespace-nowrap px-1" title="جمعیت">👥 {snap.pop}/{snap.cap}</span>
-          <span className="whitespace-nowrap px-1" title="سپاه">⚔️ {snap.army}</span>
-          <span
-            className={`whitespace-nowrap px-1 font-semibold ${
-              snap.popularity >= 65 ? 'text-emerald-300' : snap.popularity >= 45 ? 'text-amber-300' : 'text-rose-300'
-            }`}
-            title={`مالیات: ${snap.taxName} | جیره: ${snap.rationName}`}
-          >
-            😊 {snap.popularity}٪
-          </span>
-        </div>
-      )}
-
-      {/* ── Active Pending Veto Persuasion Banner ── */}
-      {ui.pendingVeto && (
-        <div className="mx-3 mt-2.5 p-2.5 rounded-xl bg-gradient-to-l from-rose-950/75 to-amber-950/50 border border-rose-400/45 text-[11px] shrink-0">
-          <div className="flex items-center gap-1.5 font-bold text-rose-200">
-            <span>⛔</span>
-            <span>وتوی باز: {ui.pendingVeto.topic}</span>
-          </div>
-          <p className="text-stone-300/95 mt-0.5 leading-snug">
-            برای شکستن وتو، دلیل منطقی بیاورید یا مصالحه‌ای (مثل جیره بیشتر، جشن یا اجرای موقت) پیشنهاد دهید.
-          </p>
-        </div>
-      )}
-
-      {/* ── Conversation Stream ── */}
-      <div ref={listRef} className="flex-1 overflow-y-auto px-3.5 py-3 space-y-3 scroll-smooth">
-        {ui.messages.map((m) => (
-          <MessageBubble key={m.id} msg={m} onFocusPoint={onFocusPoint} />
-        ))}
-
-        {ui.kingTyping && (
-          <div className="flex items-start gap-2">
-            <div className="w-7 h-7 rounded-full flex items-center justify-center bg-amber-500/20 border border-amber-400/35 text-xs shrink-0 mt-0.5">
-              👑
-            </div>
-            <div className="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-[#241a10]/90 border border-amber-400/25 text-amber-200/90 text-xs flex items-center gap-2">
-              <span>پادشاه در حال بررسی استدلال...</span>
-              <span className="inline-flex gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-amber-300 animate-bounce" style={{ animationDelay: '0ms' }} />
-                <span className="w-1.5 h-1.5 rounded-full bg-amber-300 animate-bounce" style={{ animationDelay: '160ms' }} />
-                <span className="w-1.5 h-1.5 rounded-full bg-amber-300 animate-bounce" style={{ animationDelay: '320ms' }} />
-              </span>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* ── Contextual Quick-Prompt Chips ── */}
-      {ui.suggestedPrompts.length > 0 && (
-        <div className="px-3 pt-1.5 pb-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar border-t border-white/8 shrink-0">
-          {ui.suggestedPrompts.map((p, idx) => (
+          {isCompactKb ? (
             <button
-              key={idx}
               type="button"
-              disabled={ui.kingTyping}
-              onClick={() => onSend(p.text)}
-              className={`whitespace-nowrap text-[10.5px] px-2.5 py-1 rounded-full border transition cursor-pointer disabled:opacity-40 ${
-                p.tag === 'logic'
-                  ? 'bg-emerald-500/14 hover:bg-emerald-500/26 border-emerald-400/35 text-emerald-100'
-                  : p.tag === 'king'
-                    ? 'bg-amber-500/14 hover:bg-amber-500/26 border-amber-400/35 text-amber-100'
-                    : 'bg-sky-500/14 hover:bg-sky-500/26 border-sky-400/35 text-sky-100'
+              onMouseDown={(e) => { e.preventDefault(); dismissKeyboard(); }}
+              onClick={dismissKeyboard}
+              className="h-[26px] px-2 rounded-lg text-[10.5px] font-medium bg-white/10 hover:bg-white/18 border border-white/15 text-amber-100 cursor-pointer flex items-center gap-1"
+            >
+              <span>⌨</span>
+              <span>بستن</span>
+            </button>
+          ) : (
+            <>
+              {!showSideRail && snap && (
+                <button
+                  type="button"
+                  onClick={() => setInfoTab((t) => (t === 'stats' ? null : 'stats'))}
+                  className={`h-8 px-2.5 rounded-xl text-[11px] border transition cursor-pointer ${
+                    infoTab === 'stats'
+                      ? 'bg-amber-400/22 border-amber-300/60 text-amber-100'
+                      : 'bg-white/6 hover:bg-white/12 border-white/12 text-stone-200'
+                  }`}
+                >
+                  📊 آمار
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setInfoTab((t) => (t === 'charter' ? null : 'charter'))}
+                title="میثاق دوقدرتی (توازن قدرت و وتو)"
+                className={`h-8 px-2.5 rounded-xl text-[11px] border transition cursor-pointer ${
+                  infoTab === 'charter'
+                    ? 'bg-amber-400/22 border-amber-300/60 text-amber-100'
+                    : 'bg-white/6 hover:bg-white/12 border-white/12 text-stone-200'
+                }`}
+              >
+                ⚖️ <span className="hidden sm:inline">میثاق</span>
+              </button>
+              <button
+                type="button"
+                onClick={onToggleFs}
+                title={isFs ? 'خروج از تمام‌صفحه' : 'تمام‌صفحه واقعی'}
+                className="w-8 h-8 rounded-xl flex items-center justify-center text-xs bg-white/6 hover:bg-white/12 border border-white/12 text-stone-200 cursor-pointer transition"
+              >
+                {isFs ? '🗗' : '⛶'}
+              </button>
+            </>
+          )}
+
+          {/* Primary Genshin-style Resume Button */}
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onResume}
+            className={`rounded-xl font-extrabold flex items-center gap-1.5 transition cursor-pointer shrink-0
+              bg-gradient-to-b from-amber-300 via-amber-400 to-amber-600 text-[#1b1106]
+              border border-amber-100/70 shadow-[0_4px_18px_rgba(245,196,81,0.32)]
+              hover:brightness-110 active:scale-[0.97] ${
+                isCompactKb ? 'h-[26px] px-2.5 text-[10.5px]' : 'h-8 px-3.5 text-[11.5px]'
+              }`}
+          >
+            <span>▶</span>
+            <span>{isCompactKb ? 'ادامه' : resumeLabel}</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Optional Floating Popover (Stats / Dual-Authority Charter — zero vertical push on messages!) */}
+      {!isCompactKb && infoTab && (
+        <div
+          className="absolute top-[52px] left-3 right-3 sm:right-auto sm:w-80 z-30 rounded-2xl p-3 text-[11px] border border-amber-300/40 shadow-2xl"
+          style={{
+            background: 'rgba(19, 13, 8, 0.96)',
+            backdropFilter: 'blur(16px)',
+          }}
+        >
+          <div className="flex items-center justify-between mb-2 pb-1.5 border-b border-white/10">
+            <span className="font-bold text-amber-200">
+              {infoTab === 'charter' ? '⚖️ میثاق دوقدرتی (توازن قدرت)' : '📊 وضعیت لحظه‌ای قلمرو'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setInfoTab(null)}
+              className="text-stone-400 hover:text-white px-1 cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+          {infoTab === 'charter' ? (
+            <div className="grid grid-cols-2 gap-2 leading-relaxed">
+              <div className="p-2 rounded-xl bg-sky-500/12 border border-sky-400/30 text-sky-100">
+                <div className="font-bold text-sky-300 mb-0.5">🛡️ قدرت شما (~۵۰٪)</div>
+                سپاه و سرباز، رژه، دیوار و برج، معادن، مزارع، بازار و تجارت، گسترش مرز
+              </div>
+              <div className="p-2 rounded-xl bg-amber-500/12 border border-amber-400/30 text-amber-100">
+                <div className="font-bold text-amber-300 mb-0.5">👑 وتوی شاه (~۵۰٪)</div>
+                مالیات، جیره غذایی، جشن سلطنتی، کلیسا و باغ — با <b>منطق و مصالحه</b> وتو را بشکنید!
+              </div>
+            </div>
+          ) : snap ? (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[10.5px]">
+                <span className="text-stone-300">احترام و نفوذ شما: <strong className="text-amber-300">{ui.respect}٪</strong></span>
+                <span className="text-stone-400">✓{ui.approvedCount} · ⛔{ui.vetoedCount} · 🔥{ui.overturnedCount}</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 text-[10.5px]">
+                <StatCell icon="🪙" val={snap.gold} label="طلا" />
+                <StatCell icon="🪵" val={snap.wood} label="چوب" />
+                <StatCell icon="🪨" val={snap.stone} label="سنگ" />
+                <StatCell icon="🍞" val={snap.food} label="غذا" />
+                <StatCell icon="👥" val={`${snap.pop}/${snap.cap}`} label="جمعیت" />
+                <StatCell icon="⚔️" val={snap.army} label="سپاه" />
+                <StatCell icon="😊" val={`${snap.popularity}٪`} label="رضایت" />
+                <StatCell icon="⚖️" val={snap.taxName} label="مالیات" />
+              </div>
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {/* ═══════════════════ MAIN ROYAL AUDIENCE STAGE ═══════════════════ */}
+      <div
+        className={`flex-1 min-h-0 w-full mx-auto flex overflow-hidden ${
+          isCompactKb
+            ? 'max-w-4xl px-2 py-1 gap-0'
+            : isTightLandscape
+              ? 'max-w-5xl px-3 py-2 gap-3'
+              : 'max-w-5xl px-3 sm:px-6 py-3 sm:py-4 gap-4'
+        }`}
+      >
+        {/* ── Primary Conversation Column (takes 100% height when keyboard open!) ── */}
+        <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+          {/* Pending Veto Banner (only when keyboard is CLOSED so it never steals typing space!) */}
+          {ui.pendingVeto && !isCompactKb && (
+            <div
+              className={`shrink-0 rounded-xl bg-gradient-to-l from-rose-950/85 via-[#2a1214]/90 to-amber-950/60 border border-rose-400/50 flex items-center justify-between gap-2 shadow-lg ${
+                isTightLandscape ? 'px-3 py-1.5 mb-1.5 text-[10.5px]' : 'px-3.5 py-2 mb-2.5 text-[11.5px]'
               }`}
             >
-              {p.label}
-            </button>
-          ))}
-        </div>
-      )}
-
-      {/* ── Message Composer ── */}
-      <div className="p-3 pt-2 border-t border-amber-400/18 bg-black/35 shrink-0">
-        <div className="flex items-end gap-2 bg-[#20160d]/95 border border-amber-400/30 focus-within:border-amber-300/75 rounded-2xl px-3 py-2 transition">
-          <textarea
-            ref={inputRef}
-            rows={1}
-            value={draft}
-            disabled={ui.kingTyping}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                submit();
-              }
-            }}
-            placeholder={
-              ui.pendingVeto
-                ? 'استدلال یا پیشنهاد مصالحه‌تان را بنویسید...'
-                : 'فرمان، پیشنهاد یا پیام به سلطان فرهاد...'
-            }
-            className="flex-1 bg-transparent resize-none outline-none text-[12.5px] leading-relaxed text-amber-50 placeholder:text-stone-500 max-h-28 overflow-y-auto"
-          />
-          <button
-            type="button"
-            disabled={!draft.trim() || ui.kingTyping}
-            onClick={submit}
-            className="px-3.5 py-1.5 rounded-xl font-bold text-xs shrink-0 transition cursor-pointer
-              bg-gradient-to-b from-amber-400 to-amber-600 text-[#1b1106] shadow-md
-              hover:from-amber-300 hover:to-amber-500 disabled:opacity-35 disabled:cursor-not-allowed"
-          >
-            ارسال
-          </button>
-        </div>
-        <div className="mt-1 flex items-center justify-between text-[9.5px] text-stone-500 px-1">
-          <span>فقط با گفتگو و اقناع منطقی بر سرزمین اثر بگذارید</span>
-          {ui.apiMode === 'fallback' && (
-            <span className="text-amber-400/75" title={ui.lastApiError}>
-              حالت پشتیبان فعال
-            </span>
+              <div className="min-w-0">
+                <span className="font-bold text-rose-200 ml-1.5">⛔ وتوی باز: {ui.pendingVeto.topic}</span>
+                <span className="text-stone-300/90 hidden sm:inline">
+                  — با دلیل منطقی یا مصالحه (جیره/جشن/موقت) پادشاه را قانع کنید.
+                </span>
+              </div>
+              <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/25 border border-rose-400/40 text-rose-100 shrink-0">
+                در انتظار اقناع
+              </span>
+            </div>
           )}
+
+          {/* Scrollable Message Thread — explicitly pan-y touch enabled for smooth mobile scrolling! */}
+          <div
+            ref={listRef}
+            onTouchStart={(e) => e.stopPropagation()}
+            onTouchMove={(e) => e.stopPropagation()}
+            className={`flex-1 min-h-0 overflow-y-auto overscroll-contain thin-scroll ${
+              isCompactKb ? 'space-y-1.5 px-1 py-1' : isTightLandscape ? 'space-y-2.5 px-1.5 py-1.5' : 'space-y-3.5 px-2 py-2'
+            }`}
+            style={{ touchAction: 'pan-y', WebkitOverflowScrolling: 'touch' }}
+          >
+            {ui.messages.map((m) => (
+              <DialogueCard
+                key={m.id}
+                msg={m}
+                compact={isCompactKb}
+                onFocusPoint={onFocusPoint}
+              />
+            ))}
+
+            {ui.kingTyping && (
+              <div className="flex items-start gap-2">
+                {!isCompactKb && (
+                  <div className="w-8 h-8 rounded-full flex items-center justify-center bg-gradient-to-br from-amber-500/35 to-amber-950/90 border border-amber-300/55 text-sm shrink-0 mt-0.5">
+                    👑
+                  </div>
+                )}
+                <div
+                  className={`rounded-2xl rounded-tr-sm bg-[#241a10]/92 border border-amber-300/35 text-amber-100 flex items-center gap-2 shadow-lg ${
+                    isCompactKb ? 'px-3 py-1.5 text-[11.5px]' : 'px-4 py-2.5 text-xs'
+                  }`}
+                >
+                  <span>سلطان فرهاد در حال اندیشیدن...</span>
+                  <span className="inline-flex gap-1">
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-300 animate-bounce" style={{ animationDelay: '0ms' }} />
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-300 animate-bounce" style={{ animationDelay: '150ms' }} />
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-300 animate-bounce" style={{ animationDelay: '300ms' }} />
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Contextual Quick-Prompt Chips (hidden while soft keyboard is open!) */}
+          {!isCompactKb && ui.suggestedPrompts.length > 0 && (
+            <div
+              onTouchStart={(e) => e.stopPropagation()}
+              onTouchMove={(e) => e.stopPropagation()}
+              className="shrink-0 pt-1.5 pb-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar"
+              style={{ touchAction: 'pan-x' }}
+            >
+              {ui.suggestedPrompts.map((p, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  disabled={ui.kingTyping}
+                  onClick={() => onSend(p.text)}
+                  className={`whitespace-nowrap text-[11px] px-3 py-1 rounded-full border transition cursor-pointer disabled:opacity-40 backdrop-blur-sm ${
+                    p.tag === 'logic'
+                      ? 'bg-emerald-950/70 hover:bg-emerald-900/80 border-emerald-400/45 text-emerald-100'
+                      : p.tag === 'king'
+                        ? 'bg-amber-950/70 hover:bg-amber-900/80 border-amber-400/45 text-amber-100'
+                        : 'bg-sky-950/70 hover:bg-sky-900/80 border-sky-400/45 text-sky-100'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* ── Sleek Composer Bar (always pinned cleanly right above soft keyboard!) ── */}
+          <div className={`shrink-0 ${isCompactKb ? 'pt-1 pb-0.5' : 'pt-1.5 pb-0.5'}`}>
+            <div
+              className={`flex items-center gap-2 rounded-2xl border transition shadow-xl ${
+                inputFocused
+                  ? 'bg-[#21160c]/98 border-amber-300/85 ring-1 ring-amber-300/30'
+                  : 'bg-[#1b120a]/92 border-amber-400/35 hover:border-amber-300/60'
+              } ${isCompactKb ? 'px-2.5 py-1' : 'px-3.5 py-2'}`}
+            >
+              <textarea
+                ref={inputRef}
+                rows={1}
+                enterKeyHint="send"
+                value={draft}
+                disabled={ui.kingTyping}
+                onFocus={() => setInputFocused(true)}
+                onBlur={() => setInputFocused(false)}
+                onChange={(e) => {
+                  setDraft(e.target.value);
+                  e.target.style.height = 'auto';
+                  e.target.style.height = `${Math.min(isCompactKb ? 44 : 84, e.target.scrollHeight)}px`;
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    submit();
+                  }
+                }}
+                placeholder={
+                  ui.pendingVeto
+                    ? 'استدلال یا مصالحه برای شکستن وتو...'
+                    : 'پیام، فرمان یا پیشنهاد به پادشاه...'
+                }
+                className={`flex-1 bg-transparent resize-none outline-none text-amber-50 placeholder:text-stone-400/75 overflow-y-auto ${
+                  isCompactKb ? 'text-[13px] leading-snug py-0.5 max-h-[44px]' : 'text-[13.5px] leading-relaxed max-h-[84px]'
+                }`}
+              />
+              <button
+                type="button"
+                disabled={!draft.trim() || ui.kingTyping}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={submit}
+                className={`rounded-xl font-extrabold shrink-0 transition cursor-pointer
+                  bg-gradient-to-b from-amber-300 via-amber-400 to-amber-600 text-[#1b1106]
+                  border border-amber-100/60 shadow-md hover:brightness-110 active:scale-95
+                  disabled:opacity-30 disabled:cursor-not-allowed ${
+                    isCompactKb ? 'px-3 py-1 text-[11.5px]' : 'px-4 py-1.5 text-[12.5px]'
+                  }`}
+              >
+                ارسال
+              </button>
+            </div>
+          </div>
         </div>
+
+        {/* ── Side Royal Portrait & Telemetry Rail (Landscape / Desktop when keyboard CLOSED — 0px vertical cost!) ── */}
+        {showSideRail && snap && (
+          <aside className="w-[218px] lg:w-[252px] shrink-0 hidden sm:flex flex-col gap-2.5 overflow-y-auto no-scrollbar">
+            {/* King Emblem & Mood Aura Card */}
+            <div
+              className={`rounded-2xl border border-amber-300/28 bg-[#18110a]/82 p-3 flex flex-col items-center text-center relative overflow-hidden ${
+                isTightLandscape ? 'py-2' : 'py-3.5'
+              }`}
+            >
+              <div className={`absolute inset-0 bg-gradient-to-b ${moodMeta.glow} pointer-events-none`} />
+              <div
+                className={`relative rounded-full flex items-center justify-center border-2 ${moodMeta.ring} bg-gradient-to-br from-amber-500/35 to-[#160e07] shadow-[0_0_26px_rgba(245,196,81,0.3)] ${
+                  isTightLandscape ? 'w-11 h-11 text-2xl' : 'w-14 h-14 text-3xl'
+                }`}
+              >
+                👑
+              </div>
+              <div className="relative mt-1.5 font-extrabold text-amber-100 text-[13px]">
+                سلطان فرهاد شاه
+              </div>
+              <div className="relative text-[10px] text-amber-300/85 mt-0.5">
+                {snap.eraName} • {moodMeta.emoji} {ui.mood}
+              </div>
+
+              {/* Respect Bar */}
+              <div className="relative w-full mt-2.5">
+                <div className="flex items-center justify-between text-[10px] text-stone-300 mb-1">
+                  <span>احترام شما</span>
+                  <strong className="text-amber-300">{ui.respect}٪</strong>
+                </div>
+                <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full rounded-full transition-all duration-500"
+                    style={{
+                      width: `${ui.respect}%`,
+                      background:
+                        ui.respect >= 65
+                          ? 'linear-gradient(90deg, #34d399, #fbbf24)'
+                          : ui.respect >= 40
+                            ? 'linear-gradient(90deg, #d97706, #fde047)'
+                            : 'linear-gradient(90deg, #e11d48, #f59e0b)',
+                    }}
+                  />
+                </div>
+                <div className="flex items-center justify-around text-[10px] mt-1.5 pt-1.5 border-t border-white/10">
+                  <span className="text-emerald-300" title="تأییدشده">✓ {ui.approvedCount}</span>
+                  <span className="text-rose-300" title="وتوشده">⛔ {ui.vetoedCount}</span>
+                  <span className="text-amber-300" title="وتوهای شکسته‌شده">🔥 {ui.overturnedCount}</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Live Kingdom Numbers (2×4 compact grid for referencing during persuasion!) */}
+            <div className="rounded-2xl border border-amber-300/20 bg-[#161009]/80 p-2.5">
+              <div className="grid grid-cols-2 gap-1.5 text-[10.5px]">
+                <StatCell icon="🪙" val={snap.gold} label="طلا" />
+                <StatCell icon="😊" val={`${snap.popularity}٪`} label="رضایت" highlight={snap.popularity >= 65 ? 'good' : snap.popularity < 45 ? 'bad' : undefined} />
+                <StatCell icon="🍞" val={snap.food} label="غذا" />
+                <StatCell icon="⚔️" val={snap.army} label="سپاه" />
+                <StatCell icon="🪵" val={snap.wood} label="چوب" />
+                <StatCell icon="🪨" val={snap.stone} label="سنگ" />
+                <StatCell icon="👥" val={`${snap.pop}/${snap.cap}`} label="جمعیت" />
+                <StatCell icon="⚖️" val={snap.taxName} label="مالیات" />
+              </div>
+              {!isTightLandscape && (
+                <div className="mt-2 pt-2 border-t border-white/8 text-[10px] text-stone-400 space-y-1 leading-snug">
+                  <div><span className="text-sky-300 font-semibold">🛡️ شما:</span> سپاه، دیوار، اقتصاد</div>
+                  <div><span className="text-amber-300 font-semibold">👑 شاه:</span> مالیات، جیره، جشن</div>
+                </div>
+              )}
+            </div>
+          </aside>
+        )}
       </div>
-    </aside>
+
+      {/* Subtle Genshin-style bottom antique gold hairline (hidden while keyboard open) */}
+      {!isCompactKb && (
+        <div
+          className="h-[2px] w-full shrink-0 pointer-events-none"
+          style={{
+            background: 'linear-gradient(90deg, transparent 0%, rgba(245, 196, 81, 0.5) 25%, rgba(254, 240, 184, 0.78) 50%, rgba(245, 196, 81, 0.5) 75%, transparent 100%)',
+          }}
+        />
+      )}
+    </section>
   );
 };
 
-const MessageBubble: React.FC<{ msg: ChatMessage; onFocusPoint: (x: number, z: number) => void }> = ({ msg, onFocusPoint }) => {
+const StatCell: React.FC<{ icon: string; val: string | number; label: string; highlight?: 'good' | 'bad' }> = ({
+  icon,
+  val,
+  label,
+  highlight,
+}) => (
+  <div className="rounded-xl bg-black/35 border border-white/8 px-2 py-1 flex items-center justify-between gap-1">
+    <span className="text-stone-400 text-[9.5px] truncate">{icon} {label}</span>
+    <span
+      className={`font-bold text-[10.5px] shrink-0 ${
+        highlight === 'good' ? 'text-emerald-300' : highlight === 'bad' ? 'text-rose-300' : 'text-amber-100'
+      }`}
+    >
+      {val}
+    </span>
+  </div>
+);
+
+const DialogueCard: React.FC<{
+  msg: ChatMessage;
+  compact: boolean;
+  onFocusPoint: (x: number, z: number) => void;
+}> = ({ msg, compact, onFocusPoint }) => {
   if (msg.role === 'player') {
     return (
       <div className="flex flex-col items-end">
-        <div className="max-w-[88%] px-3.5 py-2.5 rounded-2xl rounded-tl-sm bg-gradient-to-br from-sky-700/45 to-slate-800/75 border border-sky-400/35 text-sky-50 text-[12.5px] leading-relaxed shadow-sm">
+        <div
+          className={`max-w-[86%] rounded-2xl rounded-tl-sm bg-gradient-to-br from-sky-700/60 to-slate-900/88 border border-sky-300/45 text-sky-50 leading-relaxed shadow-md ${
+            compact ? 'px-3 py-1.5 text-[12px]' : 'px-4 py-2.5 text-[13px]'
+          }`}
+        >
           {msg.text}
         </div>
-        <span className="text-[9.5px] text-stone-500 mt-0.5 px-1">
-          شما (نایب‌السلطنه) • {fmtClock(msg.time)}
-        </span>
+        {!compact && (
+          <span className="text-[9.5px] text-stone-400/80 mt-0.5 px-1">
+            شما (نایب‌السلطنه) • {fmtClock(msg.time)}
+          </span>
+        )}
       </div>
     );
   }
@@ -346,36 +732,41 @@ const MessageBubble: React.FC<{ msg: ChatMessage; onFocusPoint: (x: number, z: n
     msg.domain === 'king' ? '👑 حوزه پادشاه' : '';
 
   return (
-    <div className="flex items-start gap-2">
-      <div className="w-7 h-7 rounded-full flex items-center justify-center bg-gradient-to-br from-amber-500/30 to-amber-950/90 border border-amber-400/40 text-xs shrink-0 mt-0.5">
-        👑
-      </div>
+    <div className="flex items-start gap-2 max-w-[95%]">
+      {!compact && (
+        <div className="w-8 h-8 rounded-full flex items-center justify-center bg-gradient-to-br from-amber-500/35 to-amber-950/90 border border-amber-300/50 text-sm shrink-0 mt-0.5 shadow">
+          👑
+        </div>
+      )}
       <div className="flex-1 min-w-0">
         <div
-          className={`px-3.5 py-2.5 rounded-2xl rounded-tr-sm border text-[12.5px] leading-relaxed shadow-md ${
+          className={`rounded-2xl rounded-tr-sm border leading-relaxed shadow-lg ${
+            compact ? 'px-3 py-1.5 text-[12px]' : 'px-4 py-3 text-[13.5px]'
+          } ${
             msg.verdict === 'VETOED'
-              ? 'bg-gradient-to-br from-[#2d1316]/95 to-[#1c1010]/95 border-rose-500/40 text-rose-50'
+              ? 'bg-gradient-to-br from-[#331417]/95 to-[#1d0f10]/95 border-rose-400/50 text-rose-50'
               : msg.vetoOverturned
-                ? 'bg-gradient-to-br from-[#2a210f]/95 to-[#171d12]/95 border-amber-300/60 text-amber-50'
-                : 'bg-gradient-to-br from-[#271b10]/95 to-[#1a120b]/95 border-amber-400/25 text-amber-50'
+                ? 'bg-gradient-to-br from-[#2f230e]/95 to-[#172013]/95 border-amber-300/70 text-amber-50'
+                : 'bg-gradient-to-br from-[#281b0f]/94 to-[#181009]/95 border-amber-300/35 text-amber-50'
           }`}
         >
-          {/* Verdict & Domain Badges */}
           {(vm || msg.vetoOverturned) && (
-            <div className="flex flex-wrap items-center gap-1.5 mb-1.5">
+            <div className={`flex flex-wrap items-center gap-1.5 ${compact ? 'mb-1' : 'mb-1.5'}`}>
               {vm && (
-                <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${vm.cls}`}>
+                <span className={`inline-flex items-center gap-1 font-bold rounded-full border ${
+                  compact ? 'text-[9px] px-1.5 py-0' : 'text-[10px] px-2 py-0.5'
+                } ${vm.cls}`}>
                   <span>{vm.icon}</span>
                   <span>{vm.label}</span>
                 </span>
               )}
               {msg.vetoOverturned && (
-                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border bg-amber-400/25 text-amber-100 border-amber-300/70">
+                <span className="inline-flex items-center gap-1 text-[9.5px] font-bold px-2 py-0.5 rounded-full border bg-amber-400/25 text-amber-100 border-amber-300/75">
                   🔥 وتو شکسته شد!
                 </span>
               )}
-              {domainLabel && (
-                <span className="text-[9.5px] text-stone-400 px-1.5 py-0.5 rounded-full bg-white/5 border border-white/10">
+              {!compact && domainLabel && (
+                <span className="text-[9.5px] text-stone-300/85 px-1.5 py-0.5 rounded-full bg-white/6 border border-white/10">
                   {domainLabel}
                 </span>
               )}
@@ -387,20 +778,17 @@ const MessageBubble: React.FC<{ msg: ChatMessage; onFocusPoint: (x: number, z: n
             </div>
           )}
 
-          {/* King's Persian speech */}
           <p className="whitespace-pre-wrap">{msg.text}</p>
 
-          {/* Compact reasoning line */}
-          {msg.reasoning && (
-            <div className="mt-2 pt-1.5 border-t border-white/10 text-[10.5px] text-stone-300/85 flex items-start gap-1">
-              <span className="opacity-70">📌</span>
+          {!compact && msg.reasoning && (
+            <div className="mt-2 pt-1.5 border-t border-white/10 text-[11px] text-stone-300/88 flex items-start gap-1">
+              <span className="opacity-70">✦</span>
               <span>{msg.reasoning}</span>
             </div>
           )}
 
-          {/* Executed 3D World Action Pills (clickable to focus camera!) */}
-          {msg.actions && msg.actions.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1.5">
+          {!compact && msg.actions && msg.actions.length > 0 && (
+            <div className="mt-2.5 flex flex-wrap gap-1.5">
               {msg.actions.map((a, i) => {
                 const canFocus = a.focusX !== undefined && a.focusZ !== undefined;
                 const iconUrl = a.buildingId ? buildingIconUrl(a.buildingId) : null;
@@ -410,13 +798,13 @@ const MessageBubble: React.FC<{ msg: ChatMessage; onFocusPoint: (x: number, z: n
                     type="button"
                     disabled={!canFocus}
                     onClick={() => canFocus && onFocusPoint(a.focusX!, a.focusZ!)}
-                    title={a.detail || (canFocus ? 'کلیک برای نمایش در نقشه سه‌بعدی' : undefined)}
-                    className={`inline-flex items-center gap-1.5 text-[10.5px] px-2 py-1 rounded-lg border transition ${
+                    title={a.detail || (canFocus ? 'ادامه بازی و نمایش در نقشه سه‌بعدی' : undefined)}
+                    className={`inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-xl border transition ${
                       a.ok
                         ? a.queued
-                          ? 'bg-amber-500/15 border-amber-400/35 text-amber-100'
-                          : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-100'
-                        : 'bg-rose-500/15 border-rose-400/35 text-rose-200'
+                          ? 'bg-amber-500/18 border-amber-400/40 text-amber-100'
+                          : 'bg-emerald-500/18 border-emerald-400/40 text-emerald-100'
+                        : 'bg-rose-500/18 border-rose-400/40 text-rose-200'
                     } ${canFocus ? 'hover:brightness-125 cursor-pointer' : 'cursor-default'}`}
                   >
                     {iconUrl ? (
@@ -425,7 +813,7 @@ const MessageBubble: React.FC<{ msg: ChatMessage; onFocusPoint: (x: number, z: n
                       <span>{a.icon}</span>
                     )}
                     <span>{a.label}</span>
-                    {canFocus && <span className="text-[9px] opacity-75">↗</span>}
+                    {canFocus && <span className="text-[9.5px] opacity-80">↗ مشاهده</span>}
                   </button>
                 );
               })}
@@ -433,15 +821,17 @@ const MessageBubble: React.FC<{ msg: ChatMessage; onFocusPoint: (x: number, z: n
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 text-[9.5px] text-stone-500 mt-0.5 px-1">
-          <span>سلطان فرهاد شاه • {fmtClock(msg.time)}</span>
-          {msg.modelUsed && (
-            <>
-              <span>•</span>
-              <span dir="ltr" className="opacity-75 font-mono text-[9px]">{msg.modelUsed}</span>
-            </>
-          )}
-        </div>
+        {!compact && (
+          <div className="flex items-center gap-1.5 text-[9.5px] text-stone-400/80 mt-0.5 px-1">
+            <span>سلطان فرهاد شاه • {fmtClock(msg.time)}</span>
+            {msg.modelUsed && (
+              <>
+                <span>•</span>
+                <span dir="ltr" className="opacity-80 font-mono text-[9px]">{msg.modelUsed}</span>
+              </>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
