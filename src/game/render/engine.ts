@@ -169,7 +169,7 @@ const FOOD_BIN_ORDER: { res: Res; prefix: string; step: number }[] = [
 
 const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _p = new THREE.Vector3();
 const _s = new THREE.Vector3(), _c = new THREE.Color(), _v = new THREE.Vector3();
-const _up = new THREE.Vector3(0, 1, 0), _tmp = new THREE.Color();
+const _up = new THREE.Vector3(0, 1, 0), _tmp = new THREE.Color(), KING_GOLD_COL = new THREE.Color(0xfbbf24);
 
 export class Engine {
   renderer: THREE.WebGLRenderer;
@@ -203,6 +203,8 @@ export class Engine {
   previewMode = false;
   todMode: TodMode = 'day';
   showFloats = true;
+  showBubbles = true;
+  bubbles: { unitId: number; x: number; z: number; speaker: string; text: string; isKing: boolean; t: number; max: number }[] = [];
 
   terrain!: THREE.Mesh; water!: THREE.Mesh; waterMat!: THREE.MeshStandardMaterial;
   terrainGeo!: THREE.BufferGeometry; ring!: THREE.LineLoop; floor!: THREE.Mesh;
@@ -423,6 +425,7 @@ export class Engine {
     this.sim = sim;
     this.previewMode = preview;
     this.floats.length = 0;
+    this.bubbles.length = 0;
     this.cmdPings.length = 0;
     this.mapPings.length = 0;
     const N = sim.N;
@@ -758,14 +761,45 @@ export class Engine {
         );
       }
     } else if (e.type === 'build') {
-      for (let i = 0; i < 10; i++) {
-        P.emit(
-          e.x + 1 + (r() - 0.5) * 2, y + 0.1, e.z + 1 + (r() - 0.5) * 2,
-          (r() - 0.5) * 0.7, 0.45 + r() * 0.6, (r() - 0.5) * 0.7,
-          1.05, 26, 2.1, 0.88, 0.79, 0.6, 0.48,
-        );
+      if (e.kind === 'festival') {
+        // Golden royal festival sparks & lanterns rising over the plaza!
+        for (let i = 0; i < 48; i++) {
+          const gold = i % 3 === 0;
+          const rose = i % 3 === 1;
+          P.emit(
+            e.x + (r() - 0.5) * 6.5, y + 0.5 + r() * 1.4, e.z + (r() - 0.5) * 6.5,
+            (r() - 0.5) * 2.2, 1.8 + r() * 3.2, (r() - 0.5) * 2.2,
+            1.8 + r() * 1.3, 28, 1.4,
+            gold ? 1.0 : rose ? 1.0 : 0.45,
+            gold ? 0.84 : rose ? 0.48 : 0.92,
+            gold ? 0.22 : rose ? 0.25 : 0.72,
+            0.95,
+          );
+        }
+      } else {
+        for (let i = 0; i < 10; i++) {
+          P.emit(
+            e.x + 1 + (r() - 0.5) * 2, y + 0.1, e.z + 1 + (r() - 0.5) * 2,
+            (r() - 0.5) * 0.7, 0.45 + r() * 0.6, (r() - 0.5) * 0.7,
+            1.05, 26, 2.1, 0.88, 0.79, 0.6, 0.48,
+          );
+        }
       }
     }
+  }
+
+  /** Attach a crisp floating Persian speech/thought bubble above a living unit or the King. */
+  addBubble(unitId: number, x: number, z: number, speaker: string, text: string, isKing: boolean, dur = 7.2) {
+    if (!text.trim()) return;
+    // Replace any existing bubble on the same unit (or old king bubble)
+    this.bubbles = this.bubbles.filter((b) => !(b.unitId === unitId || (isKing && b.isKing)));
+    this.bubbles.push({ unitId, x, z, speaker, text: text.trim(), isKing, t: 0, max: dur });
+    if (this.bubbles.length > 4) this.bubbles.shift();
+  }
+
+  /** Gentle cinema orbit around the centered kingdom. */
+  orbitStep(dt: number, speed = 0.055) {
+    this.taz += dt * speed;
   }
 
   // ───────────────────────── camera ─────────────────────────
@@ -1183,12 +1217,13 @@ export class Engine {
       if (u.mode === 'dead') _c.multiplyScalar(0.8);
       const fall = Math.min(1, u.deadT / 0.85), amp = u.mv > 0 ? 1 : 0;
 
-      // Subtle faction ground disc beneath alive military units
+      // Subtle faction ground disc beneath alive military units (regal gold halo for the King)
       if (u.mode !== 'dead' && def.role !== 'civil' && dots < 700) {
-        const ds = def.role === 'siege' ? 3.2 : def.horse ? 1.8 : 1.15;
-        _m.compose(_p.set(u.x, y + 0.03, u.z), _q.identity(), _s.set(ds, 1, ds));
+        const isKing = u.type === 'king';
+        const ds = isKing ? 2.15 : def.role === 'siege' ? 3.2 : def.horse ? 1.8 : 1.15;
+        _m.compose(_p.set(u.x, y + 0.035, u.z), _q.identity(), _s.set(ds, 1, ds));
         this.teamDots.setMatrixAt(dots, _m);
-        this.teamDots.setColorAt(dots, tCol);
+        this.teamDots.setColorAt(dots, isKing ? KING_GOLD_COL : tCol);
         dots++;
       }
 
@@ -1218,13 +1253,14 @@ export class Engine {
       // Lift wall-climbing assassins & ladder climbers visually up onto the rampart!
       const ti = Math.floor(u.z) * sim.N + Math.floor(u.x);
       const onWall = sim.occ[ti] && BUILDINGS[sim.B.get(sim.occ[ti])?.type || '']?.kind === 'wall' ? 0.92 : 0;
-      const sc = def.horse ? 1.85 : 2.15;
+      const isKing = u.type === 'king';
+      const sc = isKing ? 2.55 : def.horse ? 1.85 : 2.15;
       const yy = y + onWall + (def.horse ? 0.31 * 1.85 : 0);
       _p.set(u.x, yy, u.z);
       _q.setFromAxisAngle(_up, u.face);
       _m.compose(_p, _q, _s.set(sc, sc, sc));
       mesh.setMatrixAt(n, _m);
-      mesh.setColorAt(n, _c);
+      mesh.setColorAt(n, isKing ? _c.set(0xffe08a) : _c);
       (mesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).setXYZW(n, u.phase % 1, u.st, amp, fall);
       counts.set(body, n + 1);
 
@@ -1525,6 +1561,76 @@ export class Engine {
         c.fillStyle = this.ghostTip.ok ? '#dcfce7' : '#fee2e2';
         c.textAlign = 'center';
         c.fillText(this.ghostTip.text, bx + tw / 2, by + 14);
+        c.restore();
+      }
+    }
+
+    // Subtle floating golden crown marker above the living AI King (never intrusive!)
+    if (!this.previewMode && sim.teams.length === 1) {
+      for (const u of sim.U.values()) {
+        if (u.type !== 'king' || u.mode === 'dead') continue;
+        const bob = Math.sin(this.time * 2.6) * 0.09;
+        const p = this.project(u.x, sim.groundY(u.x, u.z) + 1.9 + bob, u.z);
+        if (p.ok && this.dist < 62) {
+          c.save();
+          c.font = '15px Vazirmatn, Tahoma, sans-serif';
+          c.textAlign = 'center';
+          c.shadowColor = 'rgba(251, 191, 36, 0.85)';
+          c.shadowBlur = 10;
+          c.fillText('👑', p.sx, p.sy);
+          c.restore();
+        }
+        break;
+      }
+    }
+
+    // Crisp Persian RTL floating speech/thought bubbles above the King & citizens
+    if (this.showBubbles && !this.previewMode && this.bubbles.length > 0) {
+      const placedBoxes: { x: number; y: number; w: number; h: number }[] = [];
+      for (let i = this.bubbles.length - 1; i >= 0; i--) {
+        const b = this.bubbles[i];
+        b.t += dt;
+        if (b.t >= b.max) { this.bubbles.splice(i, 1); continue; }
+        const u = sim.U.get(b.unitId);
+        if (u && u.mode !== 'dead') { b.x = u.x; b.z = u.z; }
+        const lift = b.isKing ? 2.55 : 1.75;
+        const p = this.project(b.x, sim.groundY(b.x, b.z) + lift, b.z);
+        if (!p.ok || p.sx < 24 || p.sx > this.w - 24 || p.sy < 38 || p.sy > this.h - 46) continue;
+        const fade = b.t < 0.35 ? b.t / 0.35 : b.t > b.max - 0.7 ? Math.max(0, (b.max - b.t) / 0.7) : 1;
+        c.save();
+        c.direction = 'rtl';
+        c.font = b.isKing ? '600 11.5px Vazirmatn, Tahoma, sans-serif' : '500 10.5px Vazirmatn, Tahoma, sans-serif';
+        const lineText = b.isKing ? `👑 ${b.text}` : `${b.text}`;
+        const tw = Math.min(240, c.measureText(lineText).width + 20);
+        const th = b.isKing ? 26 : 22;
+        const bx = Math.min(this.w - tw - 10, Math.max(10, p.sx - tw / 2));
+        const by = Math.max(14, p.sy - th - 6);
+        // Overlap culling so bubbles never pile up over the scenery
+        if (placedBoxes.some((o) => bx < o.x + o.w + 6 && bx + tw + 6 > o.x && by < o.y + o.h + 4 && by + th + 4 > o.y)) {
+          c.restore();
+          continue;
+        }
+        placedBoxes.push({ x: bx, y: by, w: tw, h: th });
+        c.globalAlpha = fade * (b.isKing ? 0.96 : 0.86);
+        c.fillStyle = b.isKing ? 'rgba(28, 18, 9, 0.88)' : 'rgba(15, 13, 10, 0.72)';
+        c.strokeStyle = b.isKing ? 'rgba(245, 196, 81, 0.82)' : 'rgba(255, 240, 210, 0.28)';
+        c.lineWidth = b.isKing ? 1.25 : 0.9;
+        c.beginPath();
+        c.roundRect(bx, by, tw, th, th / 2);
+        c.fill();
+        c.stroke();
+        // Tiny speech pointer triangle
+        const px = Math.min(bx + tw - 10, Math.max(bx + 10, p.sx));
+        c.beginPath();
+        c.moveTo(px - 4, by + th - 0.5);
+        c.lineTo(px + 4, by + th - 0.5);
+        c.lineTo(px, by + th + 5);
+        c.closePath();
+        c.fill();
+        c.fillStyle = b.isKing ? '#fef3c7' : '#f5ece0';
+        c.textAlign = 'center';
+        c.textBaseline = 'middle';
+        c.fillText(lineText, bx + tw / 2, by + th / 2 + 0.5, tw - 14);
         c.restore();
       }
     }

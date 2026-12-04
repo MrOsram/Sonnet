@@ -394,6 +394,11 @@ export const UNITS: Record<string, UDef> = {
     cost: {}, hp: 32, armor: 0, dmg: 2, range: 0.9, rate: 1.4, speed: 1.55, train: 0, siegeMul: 0, train_at: '',
     desc: 'کارگر و سازنده شهر.', wage: 0,
   },
+  king: {
+    id: 'king', name: 'پادشاه', icon: '👑', accent: '#fbbf24', body: 'lord', role: 'melee',
+    cost: {}, hp: 1500, armor: 20, dmg: 28, range: 1.6, rate: 1.0, speed: 1.45, train: 0, siegeMul: 0, train_at: '',
+    desc: 'سلطان فرهاد شاه — فرمانروای زنده و صاحب‌رأی سرزمین.', wage: 0,
+  },
   // ── سربازخانه ──
   spearman: {
     id: 'spearman', name: 'نیزه‌دار', icon: '🔱', accent: '#60a5fa', body: 'spearman', role: 'melee',
@@ -520,7 +525,7 @@ export const UNITS: Record<string, UDef> = {
     desc: 'مسیر عریض عبور ارتش از روی دیوار (۱۰۰ ثانیه).', wage: 0.03,
   },
 };
-export const ARMY_TYPES = Object.values(UNITS).filter((u) => u.id !== 'peasant');
+export const ARMY_TYPES = Object.values(UNITS).filter((u) => u.id !== 'peasant' && u.id !== 'king');
 
 export type Personality = 'aggressive' | 'defensive' | 'economic' | 'expansionist' | 'opportunist';
 export const PERSONALITIES: Record<Personality, { name: string; lord: string; title: string; aggr: number; econ: number; def: number; wave: number; siege: number; peace: number }> = {

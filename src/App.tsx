@@ -76,28 +76,28 @@ export function App() {
           <div className="relative flex flex-col md:flex-row gap-5 sm:gap-7 items-center justify-between">
             <div className="space-y-3 text-center md:text-right flex-1">
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-200 text-xs font-medium">
-                <span>✦</span> استراتژی سه‌بعدی قلعه‌سازی • تمام‌صفحه افقی
+                <span>👑</span> دنیای زنده سه‌بعدی • پادشاه هوش مصنوعی (gpt-6-luna)
               </span>
               <h1 className="text-2xl sm:text-4xl font-extrabold text-amber-100 tracking-tight">
                 {CRUSADER_META.title}
               </h1>
               <p className="text-xs sm:text-sm text-amber-100/80 max-w-xl leading-relaxed">
-                {CRUSADER_META.subtitle} — ساخت قلعه با دیوار و برج‌های قابل اتصال، چاله تله و خندق قیر آتشین،
-                مدیریت ۱۷ منبع و زنجیره تولید واقعی، شبیه‌سازی تک‌تک شهروندان، ۲۰ نوع نیرو و ماشین محاصره،
-                دیپلماسی و اتحاد با ۵ شخصیت هوش مصنوعی محلی. اجرا ۱۰۰٪ آفلاین روی GitHub Pages با ذخیره IndexedDB.
+                تنها یک پادشاهی زنده و خودمختار در قلب بیابان — شهروندان خودشان قلعه، مزارع، بازار،
+                کلیسا و حصارهای سنگی را می‌سازند و زندگی می‌کنند. تنها راه تعامل شما، <b>گفتگو با سلطان فرهاد شاه</b> (مجهز به هوش مصنوعی Coarena AI) است:
+                قدرت شما و پادشاه برابر است اما در حوزه‌های متفاوت؛ او می‌تواند فرمانتان را <b>وتو</b> کند و باید با <b>منطق و استدلال</b> قانعش کنید!
               </p>
               <div className="flex flex-wrap justify-center md:justify-start gap-2 pt-1 text-[11px] text-amber-200/85">
-                <span className="px-2 py-0.5 rounded-lg bg-black/35 border border-amber-700/35">🏰 ۱۰۷ مدل PBR چندمتریاله</span>
-                <span className="px-2 py-0.5 rounded-lg bg-black/35 border border-amber-700/35">⛶ حالت تمام‌صفحه بدون نوار مرورگر</span>
-                <span className="px-2 py-0.5 rounded-lg bg-black/35 border border-amber-700/35">📱 لمسی افقی + دسکتاپ</span>
-                <span className="px-2 py-0.5 rounded-lg bg-black/35 border border-amber-700/35">💾 PWA آفلاین</span>
+                <span className="px-2 py-0.5 rounded-lg bg-black/35 border border-amber-700/35">👑 چت دیپلماتیک + حق وتو</span>
+                <span className="px-2 py-0.5 rounded-lg bg-black/35 border border-amber-700/35">📦 ۲.۶ مگابایت (-۸۴٪ فشرده بی‌افت)</span>
+                <span className="px-2 py-0.5 rounded-lg bg-black/35 border border-amber-700/35">🎞 تماشای سینمایی بدون مزاحمت</span>
+                <span className="px-2 py-0.5 rounded-lg bg-black/35 border border-amber-700/35">⛶ تمام‌صفحه افقی واقعی</span>
               </div>
               <div className="pt-2 flex flex-wrap justify-center md:justify-start gap-2.5">
                 <button
                   onClick={launchFullscreen}
                   className="px-7 py-3 rounded-xl crusader-btn-gold text-sm sm:text-base shadow-xl transition cursor-pointer"
                 >
-                  ⚔ ورود به نبرد تمام‌صفحه
+                  👑 ورود به قلمرو زنده (تمام‌صفحه)
                 </button>
               </div>
             </div>

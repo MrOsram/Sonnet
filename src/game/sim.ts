@@ -82,10 +82,11 @@ export class Sim {
       const mult = i === 0 ? 1 : o.diff === 0 ? 0.8 : o.diff === 2 ? 1.25 : 1;
       for (const [k, v] of Object.entries(START_STOCK)) res[k as Res] = Math.round((v as number) * mult);
       const p = o.personalities?.[i - 1] ?? pers[(o.seed + i * 3) % pers.length];
+      const solo = o.enemies === 0;
       const t: Team = {
-        id: i, name: i === 0 ? 'شما' : PERSONALITIES[p].lord, human: i === 0, color: i, res,
-        popularity: 58, tax: 2, ration: 2, keep: 0, alive: true, rel: {}, favor: {},
-        territory: 26, personality: i === 0 ? undefined : p, ai: {},
+        id: i, name: i === 0 ? (solo ? 'قلمرو خورشید' : 'شما') : PERSONALITIES[p].lord, human: i === 0, color: i, res,
+        popularity: solo ? 64 : 58, tax: 2, ration: 2, keep: 0, alive: true, rel: {}, favor: {},
+        territory: solo ? 34 : 26, personality: i === 0 ? undefined : p, ai: {},
         hunger: 0, thirst: false, immAcc: 0, emAcc: 0, deaths: 0, kills: 0, penalty: 0, penaltyT: 0,
       };
       s.teams.push(t);
@@ -93,9 +94,13 @@ export class Sim {
     for (const a of s.teams) for (const b of s.teams) if (a.id !== b.id) { a.rel[b.id] = 'war'; a.favor[b.id] = 22; }
     for (let i = 0; i < n; i++) s.setupStart(i);
     for (const k of Object.keys(RES_INFO)) s.priceMult[k] = 1;
-    s.tod = 0.38;
+    s.tod = 0.36;
     for (let i = 0; i < n; i++) s.calcStats(i);
-    s.say('به LaLaMoz Crusader خوش آمدید! چوب‌بری و مزرعه بسازید و قلعه را مستحکم کنید.', 'good', 0);
+    if (o.enemies === 0) {
+      s.say('سلطان فرهاد شاه بر تخت مرکزی قلمرو خورشید نشست؛ مردم خودجوش ساخت شهر را آغاز کردند.', 'good', 0);
+    } else {
+      s.say('به LaLaMoz Crusader خوش آمدید! چوب‌بری و مزرعه بسازید و قلعه را مستحکم کنید.', 'good', 0);
+    }
     return s;
   }
 
@@ -179,6 +184,31 @@ export class Sim {
     this.spawnUnit('archer', i, s.x + 2.5, s.z + 4.8);
     this.spawnUnit('spearman', i, s.x - 0.5, s.z + 5.3);
     this.spawnUnit('spearman', i, s.x + 1.5, s.z + 5.3);
+    if (this.opts.enemies === 0 && i === 0) {
+      // Physical AI King strolling the royal keep plaza
+      this.spawnUnit('king', i, s.x + 0.5, s.z + 2.35);
+    }
+  }
+
+  /** Hold a royal festival in the central plaza: costs gold (+ bread/ale if stocked), lifts morale! */
+  hostFestival(team = 0): boolean {
+    const t = this.teams[team];
+    if (!t || !t.alive) return false;
+    const cost = 90;
+    if (t.res.gold < cost) return false;
+    t.res.gold -= cost;
+    if (t.res.ale >= 4) t.res.ale -= 4;
+    if (t.res.bread >= 6) t.res.bread -= 6;
+    t.penalty = Math.max(-16, t.penalty - 8); // negative penalty acts as festive morale uplift!
+    t.penaltyT = Math.max(t.penaltyT, 65);
+    t.popularity = Math.min(100, t.popularity + 10);
+    const keep = this.B.get(t.keep);
+    const kx = keep ? keep.x + 1.5 : this.N * 0.5;
+    const kz = keep ? keep.z + 4.0 : this.N * 0.5;
+    this.emit({ type: 'float', x: kx, z: kz, text: '🎉 جشن سلطنتی! (+۱۰ رضایت)', color: '#fde047' });
+    this.emit({ type: 'build', x: kx, z: kz, team, kind: 'festival' });
+    this.say('جشن بزرگ سلطنتی در میدان مرکزی برگزار شد! شادی در سراسر شهر پیچید.', 'good', team);
+    return true;
   }
 
   // ───────────────────────── events / log ─────────────────────────
@@ -1176,7 +1206,7 @@ export class Sim {
     if (t.human) {
       this.state = 'lost';
       this.emit({ type: 'defeat', x: 0, z: 0 });
-    } else if (this.teams.every((x) => x.human || !x.alive || this.teams[0].rel[x.id] === 'ally')) {
+    } else if (this.teams.length > 1 && this.teams.every((x) => x.human || !x.alive || this.teams[0].rel[x.id] === 'ally')) {
       this.state = 'won';
       this.emit({ type: 'victory', x: 0, z: 0 });
     }
@@ -1303,7 +1333,7 @@ export class Sim {
       if (R.gold >= s.wages) R.gold -= s.wages; else R.gold = 0;
       for (const k of RES) R[k] = Math.min(R[k], s.cap[k]);
       // popularity
-      t.penaltyT -= 1; if (t.penaltyT <= 0) t.penalty = Math.max(0, t.penalty - 0.35);
+      t.penaltyT -= 1; if (t.penaltyT <= 0) t.penalty = t.penalty > 0 ? Math.max(0, t.penalty - 0.35) : Math.min(0, t.penalty + 0.35);
       t.popularity += Math.max(-1.5, Math.min(1.5, s.targetPop - t.popularity));
       t.popularity = Math.max(0, Math.min(100, t.popularity));
       // immigration / emigration
@@ -1332,6 +1362,26 @@ export class Sim {
     this.droughtT = Math.max(0, this.droughtT - 1);
     this.eventT -= 1; if (this.eventT <= 0) { this.eventT = 155 + Math.random() * 115; this.randomEvent(); }
     for (const k of Object.keys(this.priceMult)) this.priceMult[k] += (1 - this.priceMult[k]) * 0.02;
+    // Eternal living oasis: sprout a fresh palm/olive sapling when woodcutters thin out trees
+    if (this.teams.length === 1 && Math.random() < 0.14 && this.map.trees.length < 110 && this.map.oases.length > 0) {
+      const o = this.map.oases[Math.floor(Math.random() * this.map.oases.length)];
+      const a = Math.random() * Math.PI * 2, d = o.r * (1.5 + Math.random() * 2.2);
+      const tx = Math.floor(o.x + Math.cos(a) * d), tz = Math.floor(o.z + Math.sin(a) * d);
+      if (this.map.inb(tx, tz) && !this.occ[this.map.idx(tx, tz)]) {
+        const tt = this.map.t[this.map.idx(tx, tz)];
+        if (tt === T.Grass || tt === T.Fertile || tt === T.Scrub) {
+          this.map.trees.push({ x: tx + 0.5, z: tz + 0.5, k: Math.random() < 0.6 ? 1 : 2, wood: 42 });
+          this.treeAt[tz * this.N + tx] = this.map.trees.length;
+          this.tV++;
+        }
+      }
+    }
+    // Solo living desert caravan bonus so isolated trading market flourishes nicely
+    if (this.teams.length === 1 && this.teams[0].alive) {
+      let hasMkt = false;
+      for (const b of this.B.values()) if (b.team === 0 && b.type === 'market' && b.prog >= 1) { hasMkt = true; break; }
+      if (hasMkt) this.teams[0].res.gold += 0.45;
+    }
   }
 
   randomEvent() {

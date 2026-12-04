@@ -1,979 +1,683 @@
-import { aiHook, diplomacy, diplomacyTick } from './ai';
-import type { DipAction } from './ai';
-import { sfx } from './audio';
-import { BUILDINGS, RES_INFO, UNITS } from './data';
-import type { Cost, Res } from './data';
-import {
-  canInstallPwa, enterFullscreenLandscape, fullscreenAvailable, isFullscreen,
-  isMobilePortrait, isStandalonePwa, onFullscreenChange, onInstallAvail,
-  onOrientationChange, toggleFullscreenLandscape, triggerInstallPwa,
-} from './fullscreen';
+import { aiHook, autoKingdomHook, executeKingdomAction, getKingdomSnapshot } from './ai';
+import type { ExecutedAction, KingdomSnapshot } from './ai';
+import { Sfx } from './audio';
+import { KingBrain } from './brain';
+import type { ApiMode, ChatMessage, CitizenLine, KingMood, PendingVeto } from './brain';
 import { AssetLib } from './render/assets';
 import { Engine, QUALITY } from './render/engine';
 import {
-  DEFAULT_SETTINGS, deleteSlot, downloadSave, listSlots, loadSettings,
-  loadSlot, saveSlot, storeSettings, unpack,
+  clearBrainState,
+  loadBrainState,
+  loadSettings,
+  loadSlot,
+  saveBrainState,
+  saveSlot,
+  storeSettings,
 } from './save';
-import type { Settings, SlotInfo } from './save';
+import type { Settings, TodMode } from './save';
 import { Sim } from './sim';
-import type { Building, LogEntry, NewGameOpts, Stance, Stats, Team, Unit } from './sim';
 
-export interface HudSnap {
-  phase: 'loading' | 'menu' | 'playing';
-  loadP: number; loadLabel: string;
-  usingFallback: boolean; failedCount: number;
-  team?: Team; stats?: Stats;
-  time: number; tod: number; speed: number; paused: boolean; state: 'playing' | 'won' | 'lost';
-  drought: boolean;
-  place: string | null; turn: number; amove: boolean; demolishMode: boolean;
-  touchMode: 'pan' | 'box' | 'order';
-  selUnits: { id: number; type: string; hp: number; maxHp: number; kills: number; stance: Stance }[];
-  selStance: Stance;
-  selBuilding: Building | null;
-  groups: number[];
-  teams: Team[];
-  statsAll: Stats[];
-  log: LogEntry[];
-  priceMult: Record<string, number>;
-  slots: SlotInfo[];
-  settings: Settings;
-  toast: { msg: string; kind: string; id: number } | null;
-  offline: { seconds: number; delta: Partial<Record<Res, number>> } | null;
+export interface SubtitleItem {
+  id: number;
+  speaker: string;
+  text: string;
+  isKing: boolean;
+}
+
+export interface UIState {
+  phase: 'loading' | 'playing';
+  loadP: number;
+  loadLabel: string;
+  usingFallback: boolean;
   fps: number;
-  advisor: { text: string; tone: 'tip' | 'warn' | 'good' } | null;
-  fullscreen: boolean;
-  fullscreenSupported: boolean;
-  standalone: boolean;
-  portrait: boolean;
-  canInstall: boolean;
+  speed: number;
+  paused: boolean;
+  simTime: number;
+  seed: number;
+  snap: KingdomSnapshot | null;
+  settings: Settings;
+  chatOpen: boolean;
+  hideHud: boolean;
+  // Royal AI King state
+  messages: ChatMessage[];
+  respect: number;
+  mood: KingMood;
+  pendingVeto: PendingVeto | null;
+  approvedCount: number;
+  vetoedCount: number;
+  overturnedCount: number;
+  unread: number;
+  apiMode: ApiMode;
+  activeModel: string;
+  lastApiError: string;
+  kingTyping: boolean;
+  suggestedPrompts: { label: string; text: string; tag: 'player' | 'king' | 'logic' }[];
+  subtitle: SubtitleItem | null;
+  toast: { text: string; kind: 'ok' | 'err' | 'info' } | null;
 }
 
 export class Controller {
-  canvas: HTMLCanvasElement; overlay: HTMLCanvasElement; minimap: HTMLCanvasElement | null = null;
-  boxEl: HTMLDivElement | null = null;
-  engine!: Engine; lib!: AssetLib; sim: Sim | null = null;
+  engine!: Engine;
+  assets!: AssetLib;
+  audio = new Sfx();
+  sim!: Sim;
+  brain!: KingBrain;
   settings: Settings = loadSettings();
-  phase: HudSnap['phase'] = 'loading';
-  loadP = 0; loadLabel = 'آماده‌سازی موتور سه‌بعدی...';
+  speed = 1;
+  paused = false;
+  chatOpen = false;
+  hideHud = false;
+  kingTyping = false;
 
-  place: string | null = null; turn = 0; amove = false; demolishMode = false;
-  touchMode: 'pan' | 'box' | 'order' = 'pan';
-  selected = new Set<number>(); selBuilding = 0;
-  groups: Set<number>[] = [new Set(), new Set(), new Set(), new Set()];
-  slots: SlotInfo[] = [];
-  toast: HudSnap['toast'] = null; toastId = 0; toastTimer: number | null = null;
-  offline: HudSnap['offline'] = null;
+  onUI: (u: UIState) => void;
+  private host: HTMLElement;
+  private raf = 0;
+  private last = 0;
+  private acc = 0;
+  private uiT = 0;
+  private autoSaveT = 0;
+  private pulseT = 4.5; // gentle initial greeting bubble shortly after entering
+  private proactiveT = 85; // first proactive King check-in after ~85s
+  private lastChatReal = 0;
+  private fps = 60;
+  private fpsAcc = 0;
+  private fpsN = 0;
+  private keys = new Set<string>();
+  private dragging: null | { mode: 'pan' | 'rot'; x: number; y: number } = null;
+  private touches = new Map<number, { x: number; y: number }>();
+  private pinchDist = 0;
+  private pinchAng = 0;
+  private userOrbitPauseT = 0;
+  private toast: UIState['toast'] = null;
+  private toastT = 0;
+  private subtitle: SubtitleItem | null = null;
+  private subtitleT = 0;
+  private subSeq = 1;
+  private phase: UIState['phase'] = 'loading';
+  private loadP = 0;
+  private loadLabel = 'آماده‌سازی قلمرو خورشید...';
+  private destroyed = false;
+  private unsubSim: (() => void) | null = null;
+  private cleanups: (() => void)[] = [];
 
-  keys = new Set<string>();
-  pts = new Map<number, { x: number; y: number }>();
-  prevPts = new Map<number, { x: number; y: number }>();
-  drag: {
-    kind: 'none' | 'pan' | 'rot' | 'box' | 'line' | 'pinch';
-    sx: number; sy: number; gx: number; gz: number;
-    lastD: number; lastA: number; moved: boolean;
-  } = { kind: 'none', sx: 0, sy: 0, gx: 0, gz: 0, lastD: 0, lastA: 0, moved: false };
-  hover: { x: number; z: number } | null = null;
-  lastTap = { t: 0, x: 0, y: 0, uid: 0 };
-
-  fullscreen = isFullscreen();
-  portrait = isMobilePortrait();
-  canInstall = canInstallPwa();
-
-  raf = 0; last = 0; snapT = 0; autoT = 90; dipT = 30; fps = 60; fpsAcc = 0; fpsN = 0;
-  lastAlertPos: { x: number; z: number } | null = null;
-  onSnap: (s: HudSnap) => void;
-  unsubSim: (() => void) | null = null;
-  unsubEnv: (() => void)[] = [];
-  disposed = false;
-
-  constructor(canvas: HTMLCanvasElement, overlay: HTMLCanvasElement, onSnap: (s: HudSnap) => void) {
-    this.canvas = canvas; this.overlay = overlay; this.onSnap = onSnap;
+  constructor(host: HTMLElement, onUI: (u: UIState) => void) {
+    this.host = host;
+    this.onUI = onUI;
+    this.audio.setVolume(this.settings.volume);
+    this.audio.setMusic(this.settings.music);
+    this.brain = new KingBrain({
+      endpoint: this.settings.aiEndpoint,
+      apiKey: this.settings.aiKey,
+      model: this.settings.aiModel,
+      aiEnabled: this.settings.aiEnabled,
+    });
+    this.boot();
   }
 
-  async start() {
-    this.emit();
-    sfx.setVolume(this.settings.volume);
-    sfx.setMusic(this.settings.music);
-    const maxAniso = /Mobi|Android/i.test(navigator.userAgent) ? 4 : 8;
-    this.lib = await AssetLib.load((p, label) => {
-      this.loadP = p; this.loadLabel = label; this.emit();
-    }, maxAniso);
-    if (this.disposed) return;
+  private async boot() {
+    this.pushUI();
+    this.assets = await AssetLib.load((p, label) => {
+      this.loadP = p;
+      this.loadLabel = label;
+      this.pushUI();
+    }, this.settings.quality === 'high' ? 8 : this.settings.quality === 'medium' ? 4 : 2);
+    if (this.destroyed) return;
 
-    const q = QUALITY[this.settings.quality] || QUALITY.medium;
-    this.engine = new Engine(this.canvas, this.overlay, this.lib, q);
-    this.engine.todMode = this.settings.todMode;
+    const canvas = document.createElement('canvas');
+    const overlay = document.createElement('canvas');
+    for (const cv of [canvas, overlay]) {
+      cv.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;';
+    }
+    this.host.innerHTML = '';
+    this.host.appendChild(canvas);
+    this.host.appendChild(overlay);
+
+    this.engine = new Engine(canvas, overlay, this.assets, QUALITY[this.settings.quality] || QUALITY.high);
+    const ro = new ResizeObserver(() => {
+      this.engine.resize(this.host.clientWidth, this.host.clientHeight);
+    });
+    ro.observe(this.host);
+    this.cleanups.push(() => ro.disconnect());
+    this.engine.resize(this.host.clientWidth || window.innerWidth, this.host.clientHeight || window.innerHeight);
     this.engine.showFloats = this.settings.showFloats;
-    this.resize();
-    this.slots = await listSlots().catch(() => []);
+    this.engine.showBubbles = this.settings.showBubbles;
     this.bindInput();
 
-    // Load an illuminated living oasis citadel behind the Start Menu!
-    const showcase = Sim.createShowcase(4242);
-    this.sim = showcase;
-    this.engine.setSim(showcase, true);
-    this.phase = 'menu';
-    this.emit();
-
-    this.last = performance.now();
-    const loop = (now: number) => {
-      if (this.disposed) return;
-      this.raf = requestAnimationFrame(loop);
-      const dt = Math.min(0.05, Math.max(0.001, (now - this.last) / 1000));
-      this.last = now;
-      this.fpsAcc += dt; this.fpsN++;
-      if (this.fpsAcc >= 0.5) { this.fps = Math.round(this.fpsN / this.fpsAcc); this.fpsAcc = 0; this.fpsN = 0; }
-
-      if (this.phase === 'playing' && this.sim) {
-        this.stepCamera(dt);
-        this.sim.step(dt);
-        if (!this.sim.paused && this.sim.state === 'playing') {
-          this.dipT -= dt * this.sim.speed;
-          if (this.dipT <= 0) { this.dipT = 28; diplomacyTick(this.sim); }
-        }
-        if (this.settings.autosave && this.sim.state === 'playing' && !this.sim.paused) {
-          this.autoT -= dt;
-          if (this.autoT <= 0) {
-            this.autoT = 90;
-            saveSlot('auto', this.sim).then(() => listSlots().then((s) => { this.slots = s; })).catch(() => {});
-          }
-        }
-        this.engine.selected = this.selected;
-        this.engine.selBuilding = this.selBuilding;
-        this.engine.frame(dt);
-        if (this.minimap) {
-          const ctx = this.minimap.getContext('2d');
-          if (ctx) this.engine.drawMinimap(ctx, this.minimap.width);
-        }
-        this.snapT -= dt;
-        if (this.snapT <= 0) { this.snapT = 0.22; this.emit(); }
-      } else if (this.phase === 'menu' && this.sim) {
-        // Gentle ambient life on the menu showcase citadel
-        this.sim.step(dt * 0.65);
-        this.engine.frame(dt);
+    // Resume saved solo living kingdom if present, otherwise generate a fresh centered oasis realm!
+    let resumed = false;
+    try {
+      const saved = await loadSlot('auto');
+      if (saved && saved.teams.length === 1 && saved.teams[0].alive) {
+        this.attachSim(saved, true);
+        const savedBrain = loadBrainState(saved.map.seed);
+        if (savedBrain) this.brain.fromJSON(savedBrain);
+        resumed = true;
       }
-    };
-    this.raf = requestAnimationFrame(loop);
+    } catch { /* fresh start */ }
+
+    if (!resumed) {
+      const seed = Math.floor(1000 + Math.random() * 89000);
+      this.startFreshRealm(seed, false);
+    }
+
+    this.phase = 'playing';
+    this.pushUI();
+    this.last = performance.now();
+    this.loop(this.last);
   }
 
-  resize() {
-    if (!this.engine) return;
-    const r = this.canvas.parentElement!.getBoundingClientRect();
-    this.engine.resize(Math.max(1, r.width), Math.max(1, r.height));
-  }
-
-  // ───────────────────────── fullscreen & PWA ─────────────────────────
-  async enterFullscreen() {
-    this.fullscreen = await enterFullscreenLandscape();
-    this.resize();
-    this.emit();
-  }
-  async toggleFullscreen() {
-    this.fullscreen = await toggleFullscreenLandscape();
-    this.resize();
-    this.emit();
-  }
-  async installPwa() {
-    const ok = await triggerInstallPwa();
-    if (ok) this.notify('برنامه لالاموز کروسیدر با موفقیت نصب شد!', 'good');
-    this.canInstall = canInstallPwa();
-    this.emit();
-  }
-
-  // ───────────────────────── game lifecycle ─────────────────────────
-  private attachSim(sim: Sim) {
+  private attachSim(sim: Sim, keepOrbit = false) {
     this.unsubSim?.();
     this.sim = sim;
-    sim.hooks = [aiHook];
-    this.selected.clear(); this.selBuilding = 0;
-    this.groups.forEach((g) => g.clear());
-    this.place = null; this.amove = false; this.demolishMode = false;
-    this.lastAlertPos = null;
-    this.engine.clearGhosts();
+    sim.hooks = [autoKingdomHook, aiHook];
     this.engine.setSim(sim, false);
+    this.applyTodMode(this.settings.todMode);
+
+    // Ensure King unit exists even on migrated solo saves
+    const hasKing = [...sim.U.values()].some((u) => u.team === 0 && u.type === 'king' && u.mode !== 'dead');
+    if (!hasKing && sim.teams.length === 1) {
+      const k = sim.keepOf(0);
+      const kx = k ? k.x + 1.5 : sim.N * 0.5;
+      const kz = k ? k.z + 3.4 : sim.N * 0.5 + 2.4;
+      sim.spawnUnit('king', 0, kx, kz);
+    }
+
+    this.focusCenter(keepOrbit);
     this.unsubSim = sim.on((e) => {
-      const cam = this.engine.camera.position;
-      const d = Math.hypot(e.x - cam.x, e.z - cam.z);
-      const near = Math.max(0, Math.min(1, 1 - d / 82));
-      if (e.type === 'hit') sfx.play(e.kind === 'boom' ? 'boom' : 'hit', near);
-      else if (e.type === 'shot') sfx.play('shot', near * 0.7);
-      else if (e.type === 'fire') sfx.play('fire', near);
-      else if (e.type === 'trap') sfx.play('trap', near);
-      else if (e.type === 'stone') sfx.play('stone', near);
-      else if (e.type === 'die') sfx.play('die', near * 0.55);
-      else if (e.type === 'build' && e.team === 0) sfx.play('build', 0.9);
-      else if (e.type === 'destroy' && e.kind !== 'quiet') sfx.play('destroy', Math.max(0.2, near));
-      else if (e.type === 'horn') sfx.play('horn', 1);
-      else if (e.type === 'victory') { sfx.play('victory', 1); this.emit(); }
-      else if (e.type === 'defeat') { sfx.play('defeat', 1); this.emit(); }
-      else if (e.type === 'alert') { this.lastAlertPos = { x: e.x, z: e.z }; }
-    });
-    this.phase = 'playing';
-    this.autoT = 90; this.dipT = 28;
-    this.emit();
-  }
-
-  newGame(o: NewGameOpts) {
-    sfx.init();
-    void this.enterFullscreen();
-    const sim = Sim.create(o);
-    this.offline = null;
-    this.attachSim(sim);
-    this.notify('قلعه آماده است! چوب‌بر و مزرعه بسازید و سپاه آماده کنید.', 'good');
-  }
-
-  async openSlot(id: string) {
-    sfx.init();
-    void this.enterFullscreen();
-    try {
-      const sim = await loadSlot(id);
-      const elapsed = sim.savedAt ? (Date.now() - sim.savedAt) / 1000 : 0;
-      this.offline = elapsed > 60 ? sim.simulateOffline(elapsed) : null;
-      this.attachSim(sim);
-      this.notify('ذخیره با موفقیت بارگذاری شد', 'good');
-    } catch (e: any) {
-      this.notify(e?.message || 'خطا در بارگذاری', 'bad');
-    }
-  }
-
-  async saveTo(id: string, name?: string) {
-    if (!this.sim || this.phase !== 'playing') return;
-    try {
-      await saveSlot(id, this.sim, name);
-      this.slots = await listSlots();
-      this.notify('بازی ذخیره شد ✓', 'good');
-      sfx.play('good');
-      this.emit();
-    } catch {
-      this.notify('خطا در ذخیره‌سازی (حافظه مرورگر پر است؟)', 'bad');
-    }
-  }
-
-  async delSlot(id: string) {
-    await deleteSlot(id);
-    this.slots = await listSlots();
-    this.emit();
-  }
-
-  exportSave() {
-    if (!this.sim || this.phase !== 'playing') return;
-    downloadSave(this.sim);
-    this.notify('فایل ذخیره دانلود شد', 'good');
-  }
-
-  async importSave(file: File) {
-    sfx.init();
-    try {
-      const sim = unpack(await file.text());
-      const elapsed = sim.savedAt ? (Date.now() - sim.savedAt) / 1000 : 0;
-      this.offline = elapsed > 60 ? sim.simulateOffline(elapsed) : null;
-      this.attachSim(sim);
-      this.notify('فایل ذخیره وارد شد', 'good');
-    } catch (e: any) {
-      this.notify(e?.message || 'فایل ذخیره نامعتبر است', 'bad');
-    }
-  }
-
-  backToMenu() {
-    if (this.sim && this.phase === 'playing' && this.settings.autosave && this.sim.state === 'playing') {
-      saveSlot('auto', this.sim).then(() => listSlots().then((s) => { this.slots = s; this.emit(); })).catch(() => {});
-    }
-    this.unsubSim?.();
-    const showcase = Sim.createShowcase(4242);
-    this.sim = showcase;
-    this.engine.clearGhosts();
-    this.engine.setSim(showcase, true);
-    this.phase = 'menu';
-    this.emit();
-  }
-
-  // ───────────────────────── commands ─────────────────────────
-  setPlace(type: string | null) {
-    sfx.init(); sfx.play('click');
-    this.place = type; this.amove = false; this.demolishMode = false;
-    if (!type) this.engine.clearGhosts();
-    else { this.selBuilding = 0; this.selected.clear(); }
-    this.emit();
-  }
-  toggleDemolish() {
-    sfx.init(); sfx.play('click');
-    this.demolishMode = !this.demolishMode;
-    this.place = null; this.amove = false;
-    this.engine.clearGhosts();
-    this.emit();
-  }
-  rotateBuild() { this.turn = (this.turn + 1) & 3; sfx.play('click'); this.updateGhost(); this.emit(); }
-  setSpeed(sp: number) { if (this.sim) { this.sim.speed = sp; this.sim.paused = false; sfx.play('click'); this.emit(); } }
-  togglePause() { if (this.sim) { this.sim.paused = !this.sim.paused; sfx.play('click'); this.emit(); } }
-  setTax(i: number) { if (this.sim) { this.sim.teams[0].tax = i; this.sim.calcStats(0); sfx.play('click'); this.emit(); } }
-  setRation(i: number) { if (this.sim) { this.sim.teams[0].ration = i; this.sim.calcStats(0); sfx.play('click'); this.emit(); } }
-  setTouchMode(m: HudSnap['touchMode']) { this.touchMode = m; this.place = null; this.demolishMode = false; this.engine.clearGhosts(); sfx.play('click'); this.emit(); }
-
-  setStance(st: Stance) {
-    if (!this.sim || !this.selected.size) return;
-    this.sim.setStance(Array.from(this.selected), st);
-    sfx.play('click');
-    this.emit();
-  }
-
-  train(type: string) {
-    if (!this.sim || !this.selBuilding) return;
-    sfx.init();
-    if (this.sim.queueUnit(0, this.selBuilding, type)) sfx.play('coin');
-    else { sfx.play('warn'); this.notify('منابع یا جمعیت کافی نیست (صف حداکثر ۸)', 'warn'); }
-    this.emit();
-  }
-  cancelQueue(idx: number) {
-    if (!this.sim || !this.selBuilding) return;
-    if (this.sim.cancelQueue(0, this.selBuilding, idx)) {
-      sfx.play('click');
-      this.notify('سفارش لغو و منابع بازگردانده شد', 'info');
-      this.emit();
-    }
-  }
-  repair() {
-    if (!this.sim || !this.selBuilding) return;
-    if (this.sim.repair(0, this.selBuilding)) { sfx.play('build'); this.notify('ساختمان تعمیر شد ✓', 'good'); }
-    else { sfx.play('warn'); this.notify('منابع کافی نیست یا ساختمان سالم است', 'warn'); }
-    this.emit();
-  }
-  demolish() {
-    if (!this.sim || !this.selBuilding) return;
-    const b = this.sim.B.get(this.selBuilding);
-    if (!b || b.team !== 0 || b.type === 'keep') return;
-    this.sim.demolish(0, b.id);
-    this.selBuilding = 0; sfx.play('place');
-    this.notify('تخریب شد (۶۰٪ منابع بازگشت)', 'info');
-    this.emit();
-  }
-  ignitePitch(id?: number) {
-    if (!this.sim) return;
-    const bid = id ?? this.selBuilding;
-    const b = this.sim.B.get(bid);
-    if (!b || b.team !== 0 || b.type !== 'pitchditch') return;
-    const c = this.sim.center(b);
-    this.sim.ignitePitch(c.x, c.z, 2.2);
-    sfx.play('fire');
-    this.notify('🔥 خندق قیر شعله‌ور شد!', 'warn');
-    this.emit();
-  }
-  igniteAllPitch() {
-    if (!this.sim) return;
-    let n = 0;
-    for (const b of this.sim.B.values()) {
-      if (b.team === 0 && b.type === 'pitchditch' && b.prog >= 1 && b.pitchFire <= 0) {
-        const c = this.sim.center(b);
-        this.sim.ignitePitch(c.x, c.z, 2.2);
-        n++;
+      if (e.type === 'build') {
+        this.audio.play(e.kind === 'festival' ? 'horn' : 'build', 0.45);
+      } else if (e.type === 'horn') {
+        this.audio.play('horn', 0.55);
       }
-    }
-    if (n > 0) { sfx.play('fire'); this.notify('🔥 همه خندق‌های قیر روشن شدند!', 'warn'); }
-    else this.notify('خندق قیر آماده‌ای یافت نشد', 'info');
-    this.emit();
+    });
   }
-  expand() {
-    if (!this.sim) return;
-    const t = this.sim.teams[0];
-    const lvl = Math.round((t.territory - 26) / 5);
-    const cost = 240 * (lvl + 1);
-    const ok = this.sim.expand(0);
-    if (ok) this.notify(`قلمرو گسترش یافت! (شعاع ${t.territory})`, 'good');
-    else this.notify(lvl >= 5 ? 'قلمرو به بیشینه رسیده است' : `برای گسترش قلمرو ${cost} طلا لازم است`, 'warn');
-    sfx.play(ok ? 'good' : 'warn');
-    this.emit();
-  }
-  trade(res: Res, qty: number, buy: boolean) {
-    if (!this.sim) return;
-    const r = this.sim.trade(0, res, qty, buy);
-    this.notify(r.msg, r.ok ? 'good' : 'warn');
-    sfx.play(r.ok ? 'coin' : 'warn');
-    this.emit();
-  }
-  dip(to: number, action: DipAction) {
-    if (!this.sim) return;
-    const msg = diplomacy(this.sim, 0, to, action);
-    this.notify(msg, action === 'war' ? 'bad' : 'info');
-    sfx.play(action === 'war' ? 'horn' : action === 'ally' ? 'victory' : 'click');
-    this.emit();
-  }
-  centerKeep() {
-    if (!this.sim) return;
-    const k = this.sim.keepOf(0);
-    if (k) { const c = this.sim.center(k); this.engine.setView(c.x, c.z); sfx.play('click'); }
-  }
-  jumpLastAlert() {
-    if (this.lastAlertPos) { this.engine.setView(this.lastAlertPos.x, this.lastAlertPos.z); sfx.play('click'); }
-  }
-  selectArmy() {
-    if (!this.sim) return;
-    this.selected.clear();
-    for (const u of this.sim.U.values()) if (u.team === 0 && u.mode !== 'dead' && UNITS[u.type].role !== 'civil') this.selected.add(u.id);
-    this.selBuilding = 0; sfx.play('click');
-    if (this.selected.size === 0) this.notify('هنوز نیروی نظامی ندارید', 'info');
-    this.emit();
-  }
-  assignGroup(idx: number) {
-    if (idx < 0 || idx >= 4) return;
-    this.groups[idx] = new Set(this.selected);
-    sfx.play('click');
-    if (this.selected.size) this.notify(`گروه ${idx + 1} ثبت شد (${this.selected.size} نیرو)`, 'info');
-    this.emit();
-  }
-  recallGroup(idx: number) {
-    if (!this.sim || idx < 0 || idx >= 4) return;
-    const live = new Set<number>();
-    let sx = 0, sz = 0;
-    for (const id of this.groups[idx]) {
-      const u = this.sim.U.get(id);
-      if (u && u.mode !== 'dead' && u.team === 0) { live.add(id); sx += u.x; sz += u.z; }
-    }
-    this.groups[idx] = live;
-    if (!live.size) { this.notify(`گروه ${idx + 1} خالی است`, 'info'); return; }
-    this.selected = new Set(live);
-    this.selBuilding = 0;
-    this.engine.setView(sx / live.size, sz / live.size);
-    sfx.play('click');
-    this.emit();
-  }
-  retreat() {
-    if (!this.sim || !this.selected.size) return;
-    const k = this.sim.keepOf(0); if (!k) return;
-    const c = this.sim.center(k);
-    this.sim.orderMove(Array.from(this.selected), c.x, c.z + 3, 'retreat');
-    this.engine.addCmdPing(c.x, c.z + 3, '#60a5fa');
-    sfx.play('order');
-    this.notify('فرمان عقب‌نشینی به قلعه', 'info');
-  }
-  guard() {
-    if (!this.sim || !this.selected.size) return;
-    this.sim.orderGuard(Array.from(this.selected));
-    sfx.play('order');
-    this.notify('حالت نگهبانی فعال شد', 'info');
-  }
-  toggleAmove() { this.amove = !this.amove; this.place = null; this.demolishMode = false; this.engine.clearGhosts(); sfx.play('click'); this.emit(); }
-  minimapJump(nx: number, ny: number) { if (this.sim) this.engine.setView(nx * this.sim.N, ny * this.sim.N); }
 
-  applySettings(patch: Partial<Settings>) {
-    const prevQ = this.settings.quality;
+  /** Start a brand-new single centered living kingdom. */
+  startFreshRealm(seed?: number, notify = true) {
+    const s = seed ?? Math.floor(1000 + Math.random() * 89000);
+    clearBrainState();
+    this.brain = new KingBrain({
+      endpoint: this.settings.aiEndpoint,
+      apiKey: this.settings.aiKey,
+      model: this.settings.aiModel,
+      aiEnabled: this.settings.aiEnabled,
+    });
+    const sim = Sim.create({ seed: s, size: 76, enemies: 0, diff: 1 });
+    this.paused = false;
+    this.speed = 1;
+    this.pulseT = 4.0;
+    this.proactiveT = 80;
+    this.attachSim(sim, false);
+    if (notify) this.notify('سرزمین جدید در قلب بیابان بنیان‌گذاری شد', 'ok');
+    this.pushUI();
+  }
+
+  focusCenter(keepAngle = false) {
+    if (!this.sim || !this.engine) return;
+    const k = this.sim.keepOf(0);
+    const c = k ? this.sim.center(k) : { x: this.sim.N * 0.5, z: this.sim.N * 0.5 };
+    this.engine.setView(c.x, c.z + 0.8);
+    if (!keepAngle) {
+      this.engine.tdist = 29;
+      this.engine.dist = 35;
+      this.engine.tpit = 0.66;
+      this.engine.pit = 0.66;
+      this.engine.taz = 0.58;
+      this.engine.az = 0.42;
+    }
+  }
+
+  focusKing() {
+    if (!this.sim || !this.engine) return;
+    const king = [...this.sim.U.values()].find((u) => u.team === 0 && u.type === 'king' && u.mode !== 'dead');
+    if (king) {
+      this.engine.setView(king.x, king.z);
+      this.engine.tdist = 16;
+      this.userOrbitPauseT = 6;
+    } else {
+      this.focusCenter(true);
+    }
+  }
+
+  focusPoint(x: number, z: number, zoom = 20) {
+    if (!this.engine) return;
+    this.engine.setView(x, z);
+    this.engine.tdist = Math.min(this.engine.tdist, zoom);
+    this.userOrbitPauseT = 8;
+  }
+
+  setChatOpen(open: boolean) {
+    this.chatOpen = open;
+    if (open) {
+      this.brain.markRead();
+      this.hideHud = false;
+      saveBrainState(this.sim.map.seed, this.brain.toJSON());
+    }
+    this.pushUI();
+  }
+
+  toggleChat() { this.setChatOpen(!this.chatOpen); }
+  toggleHud() { this.hideHud = !this.hideHud; if (this.hideHud) this.chatOpen = false; this.pushUI(); }
+  setSpeed(s: number) { this.speed = s; this.paused = false; this.pushUI(); }
+  togglePause() { this.paused = !this.paused; this.pushUI(); }
+
+  toggleAutoOrbit() {
+    this.setSettings({ autoOrbit: !this.settings.autoOrbit });
+    this.userOrbitPauseT = 0;
+  }
+
+  setSettings(patch: Partial<Settings>) {
     this.settings = { ...this.settings, ...patch };
     storeSettings(this.settings);
-    sfx.setVolume(this.settings.volume);
-    sfx.setMusic(this.settings.music);
+    this.audio.setVolume(this.settings.volume);
+    this.audio.setMusic(this.settings.music);
     if (this.engine) {
-      this.engine.todMode = this.settings.todMode;
-      this.engine.showFloats = this.settings.showFloats;
-      if (patch.quality && patch.quality !== prevQ) {
-        this.engine.applyQuality(QUALITY[patch.quality] || QUALITY.medium);
-        this.notify('کیفیت گرافیکی اعمال شد ✓', 'good');
-      }
+      if (patch.quality) this.engine.applyQuality(QUALITY[this.settings.quality] || QUALITY.high);
+      if (patch.showFloats !== undefined) this.engine.showFloats = this.settings.showFloats;
+      if (patch.showBubbles !== undefined) this.engine.showBubbles = this.settings.showBubbles;
+      if (patch.todMode) this.applyTodMode(this.settings.todMode);
     }
-    this.emit();
-  }
-  dismissOffline() { this.offline = null; this.emit(); }
-  notify(msg: string, kind: 'info' | 'warn' | 'good' | 'bad' = 'info') {
-    this.toast = { msg, kind, id: ++this.toastId };
-    if (this.toastTimer !== null) clearTimeout(this.toastTimer);
-    this.toastTimer = window.setTimeout(() => { this.toast = null; this.emit(); }, 3200);
-    this.emit();
-  }
-
-  // ───────────────────────── input (mouse + accurate per-pointer touch) ─────────────────────────
-  bindInput() {
-    const cv = this.canvas;
-    const onResize = () => this.resize();
-    const ro = new ResizeObserver(onResize); ro.observe(cv.parentElement!);
-
-    this.unsubEnv.push(
-      () => ro.disconnect(),
-      onFullscreenChange((on) => { this.fullscreen = on; this.resize(); this.emit(); }),
-      onOrientationChange((p) => { this.portrait = p; this.resize(); this.emit(); }),
-      onInstallAvail((a) => { this.canInstall = a; this.emit(); }),
-    );
-
-    const onDown = (e: PointerEvent) => {
-      if (this.phase !== 'playing' || !this.sim) return;
-      sfx.init();
-      cv.setPointerCapture(e.pointerId);
-      const pt = { x: e.clientX, y: e.clientY };
-      this.pts.set(e.pointerId, pt);
-      this.prevPts.set(e.pointerId, { ...pt });
-
-      if (this.pts.size === 2) {
-        const [a, b] = Array.from(this.pts.values());
-        this.drag = {
-          kind: 'pinch', sx: 0, sy: 0, gx: 0, gz: 0,
-          lastD: Math.hypot(a.x - b.x, a.y - b.y),
-          lastA: Math.atan2(b.y - a.y, b.x - a.x),
-          moved: true,
-        };
-        if (this.boxEl) this.boxEl.style.display = 'none';
-        return;
-      }
-
-      const touch = e.pointerType === 'touch';
-      if (e.button === 1 || (e.button === 0 && e.altKey)) {
-        this.drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, gx: 0, gz: 0, lastD: 0, lastA: 0, moved: false };
-        return;
-      }
-      if (e.button === 2) {
-        this.drag = { kind: 'rot', sx: e.clientX, sy: e.clientY, gx: 0, gz: 0, lastD: 0, lastA: 0, moved: false };
-        return;
-      }
-
-      const g = this.engine.groundAt(e.clientX, e.clientY);
-      if (this.place && g) {
-        const def = BUILDINGS[this.place];
-        if (def.lineBuild) {
-          this.drag = { kind: 'line', sx: e.clientX, sy: e.clientY, gx: Math.floor(g.x), gz: Math.floor(g.z), lastD: 0, lastA: 0, moved: false };
-          this.hover = g; this.updateGhost();
-          return;
-        }
-        if (touch) {
-          this.drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, gx: g.x, gz: g.z, lastD: 0, lastA: 0, moved: false };
-          this.hover = g; this.updateGhost();
-          return;
-        }
-        this.tryPlaceAt(g.x, g.z);
-        return;
-      }
-      if (touch) {
-        this.drag = { kind: this.touchMode === 'box' ? 'box' : 'pan', sx: e.clientX, sy: e.clientY, gx: 0, gz: 0, lastD: 0, lastA: 0, moved: false };
-      } else {
-        this.drag = { kind: 'box', sx: e.clientX, sy: e.clientY, gx: 0, gz: 0, lastD: 0, lastA: 0, moved: false };
-      }
-    };
-
-    const onMove = (e: PointerEvent) => {
-      if (this.phase !== 'playing' || !this.sim) return;
-      const prev = this.prevPts.get(e.pointerId) || { x: e.clientX, y: e.clientY };
-      const dx = e.clientX - prev.x;
-      const dy = e.clientY - prev.y;
-      this.prevPts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (this.pts.has(e.pointerId)) this.pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-      if (this.drag.kind === 'pinch' && this.pts.size >= 2) {
-        const [a, b] = Array.from(this.pts.values());
-        const d = Math.hypot(a.x - b.x, a.y - b.y), an = Math.atan2(b.y - a.y, b.x - a.x);
-        if (this.drag.lastD > 0) this.engine.zoom(this.drag.lastD / Math.max(10, d));
-        let da = an - this.drag.lastA;
-        if (da > Math.PI) da -= Math.PI * 2;
-        if (da < -Math.PI) da += Math.PI * 2;
-        this.engine.rotate(da * 0.9);
-        this.drag.lastD = d; this.drag.lastA = an;
-        return;
-      }
-      if (this.drag.kind === 'pan') {
-        if (Math.hypot(e.clientX - this.drag.sx, e.clientY - this.drag.sy) > 8) this.drag.moved = true;
-        if (this.drag.moved) this.engine.panScreen(dx, dy);
-        return;
-      }
-      if (this.drag.kind === 'rot') {
-        if (Math.hypot(e.clientX - this.drag.sx, e.clientY - this.drag.sy) > 6) this.drag.moved = true;
-        if (this.drag.moved) { this.engine.rotate(-dx * 0.0068); this.engine.tilt(dy * 0.0045); }
-        return;
-      }
-      if (this.drag.kind === 'box') {
-        if (Math.hypot(e.clientX - this.drag.sx, e.clientY - this.drag.sy) > 7) this.drag.moved = true;
-        if (this.drag.moved && this.boxEl) {
-          const r = cv.getBoundingClientRect();
-          const ax = Math.min(this.drag.sx, e.clientX) - r.left, ay = Math.min(this.drag.sy, e.clientY) - r.top;
-          Object.assign(this.boxEl.style, {
-            display: 'block', left: ax + 'px', top: ay + 'px',
-            width: Math.abs(e.clientX - this.drag.sx) + 'px', height: Math.abs(e.clientY - this.drag.sy) + 'px',
-          });
-        }
-        return;
-      }
-      if (this.place) {
-        this.hover = this.engine.groundAt(e.clientX, e.clientY);
-        this.updateGhost();
-      }
-    };
-
-    const onUp = (e: PointerEvent) => {
-      const had = this.pts.delete(e.pointerId);
-      this.prevPts.delete(e.pointerId);
-      if (!had || this.phase !== 'playing' || !this.sim) return;
-      const d = this.drag;
-      if (this.boxEl) this.boxEl.style.display = 'none';
-      if (d.kind === 'pinch') { if (this.pts.size === 0) d.kind = 'none'; return; }
-
-      if (d.kind === 'line' && this.place) {
-        const g = this.engine.groundAt(e.clientX, e.clientY);
-        if (g) {
-          const pts = lineTiles(d.gx, d.gz, Math.floor(g.x), Math.floor(g.z));
-          let placed = 0, lastErr = '';
-          for (const [x, z] of pts) {
-            const chk = this.sim.canPlace(0, this.place, x, z, this.turn);
-            if (chk.ok && this.sim.place(0, this.place, x, z, this.turn)) placed++;
-            else if (chk.reason) lastErr = chk.reason;
-          }
-          if (placed) {
-            sfx.play('place');
-            if (placed > 1) this.notify(`${placed}× ${BUILDINGS[this.place].name} ساخته شد`, 'good');
-          } else if (lastErr) {
-            sfx.play('warn'); this.notify(lastErr, 'warn');
-          }
-          this.emit();
-        }
-      } else if (d.kind === 'rot' && !d.moved) {
-        if (this.place || this.demolishMode || this.amove) {
-          this.place = null; this.demolishMode = false; this.amove = false;
-          this.engine.clearGhosts(); this.emit();
-        } else this.issueOrder(e.clientX, e.clientY, false);
-      } else if (d.kind === 'box' && d.moved) {
-        const us = this.engine.unitsInRect(d.sx, d.sy, e.clientX, e.clientY, (u) => u.team === 0 && UNITS[u.type].role !== 'civil');
-        if (!e.shiftKey) this.selected.clear();
-        for (const u of us) this.selected.add(u.id);
-        this.selBuilding = 0; sfx.play('click'); this.emit();
-      } else if (!d.moved) {
-        if (this.place) {
-          const g = this.engine.groundAt(e.clientX, e.clientY);
-          if (g) this.tryPlaceAt(g.x, g.z);
-        } else if (this.demolishMode) {
-          const g = this.engine.groundAt(e.clientX, e.clientY);
-          if (g) {
-            const tx = Math.floor(g.x), tz = Math.floor(g.z);
-            const id = this.sim.map.inb(tx, tz) ? this.sim.occ[tz * this.sim.N + tx] : 0;
-            const b = id ? this.sim.B.get(id) : null;
-            if (b && b.team === 0 && b.type !== 'keep') {
-              this.sim.demolish(0, b.id);
-              sfx.play('place');
-              this.notify(`${BUILDINGS[b.type].name} تخریب شد`, 'info');
-              this.emit();
-            }
-          }
-        } else if (this.amove) {
-          this.issueOrder(e.clientX, e.clientY, true);
-          this.amove = false; this.emit();
-        } else if (e.pointerType === 'touch' && this.touchMode === 'order' && this.selected.size) {
-          this.issueOrder(e.clientX, e.clientY, false);
-        } else {
-          this.tapSelect(e.clientX, e.clientY, e.shiftKey, e.pointerType === 'touch');
-        }
-      }
-      d.kind = 'none';
-      this.updateGhost();
-    };
-
-    const onWheel = (e: WheelEvent) => {
-      if (this.phase !== 'playing') return;
-      e.preventDefault();
-      this.engine.zoom(Math.exp(e.deltaY * 0.0011));
-    };
-    const onCtx = (e: MouseEvent) => e.preventDefault();
-
-    const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) return;
-      const k = e.key.toLowerCase();
-      if (e.type === 'keyup') { this.keys.delete(k); return; }
-      this.keys.add(k);
-      if (k === 'f') { e.preventDefault(); void this.toggleFullscreen(); return; }
-      if (this.phase !== 'playing' || !this.sim) return;
-
-      // Control groups: Ctrl+1..4 assign, Shift+1..4 recall
-      if (['1', '2', '3', '4'].includes(k) && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault(); this.assignGroup(+k - 1); return;
-      }
-      if (['1', '2', '3', '4'].includes(e.code.replace('Digit', '')) && e.shiftKey) {
-        e.preventDefault(); this.recallGroup(+e.code.replace('Digit', '') - 1); return;
-      }
-
-      if (k === 'escape') { this.place = null; this.amove = false; this.demolishMode = false; this.selected.clear(); this.selBuilding = 0; this.engine.clearGhosts(); this.emit(); }
-      else if (k === 'r' && this.place) this.rotateBuild();
-      else if (k === ' ') { e.preventDefault(); this.togglePause(); }
-      else if (k === '1') this.setSpeed(1);
-      else if (k === '2') this.setSpeed(2);
-      else if (k === '3') this.setSpeed(4);
-      else if (k === '4') this.setSpeed(8);
-      else if (k === 'h') this.centerKeep();
-      else if (k === 'a' && this.selected.size) this.toggleAmove();
-      else if (k === 'g' && this.selected.size) this.guard();
-      else if (k === 'delete' || k === 'backspace') this.demolish();
-    };
-
-    cv.addEventListener('pointerdown', onDown);
-    cv.addEventListener('pointermove', onMove);
-    cv.addEventListener('pointerup', onUp);
-    cv.addEventListener('pointercancel', onUp);
-    cv.addEventListener('wheel', onWheel, { passive: false });
-    cv.addEventListener('contextmenu', onCtx);
-    window.addEventListener('keydown', onKey);
-    window.addEventListener('keyup', onKey);
-    const onBlur = () => this.keys.clear();
-    window.addEventListener('blur', onBlur);
-
-    this.unsubEnv.push(() => {
-      cv.removeEventListener('pointerdown', onDown);
-      cv.removeEventListener('pointermove', onMove);
-      cv.removeEventListener('pointerup', onUp);
-      cv.removeEventListener('pointercancel', onUp);
-      cv.removeEventListener('wheel', onWheel);
-      cv.removeEventListener('contextmenu', onCtx);
-      window.removeEventListener('keydown', onKey);
-      window.removeEventListener('keyup', onKey);
-      window.removeEventListener('blur', onBlur);
-    });
-  }
-
-  stepCamera(dt: number) {
-    let fx = 0, fz = 0;
-    const k = this.keys;
-    if (k.has('w') || k.has('arrowup')) fz += 1;
-    if (k.has('s') || k.has('arrowdown')) fz -= 1;
-    if (k.has('d') || k.has('arrowright')) fx += 1;
-    if (k.has('a') || k.has('arrowleft')) fx -= 1;
-    if (fx || fz) this.engine.panKeys(fx, fz, dt);
-    if (k.has('q')) this.engine.rotate(1.65 * dt);
-    if (k.has('e')) this.engine.rotate(-1.65 * dt);
-  }
-
-  tryPlaceAt(gx: number, gz: number) {
-    if (!this.sim || !this.place) return;
-    const def = BUILDINGS[this.place], [w, d] = this.sim.dims(def, this.turn);
-    const x = Math.round(gx - w / 2), z = Math.round(gz - d / 2);
-    const chk = this.sim.canPlace(0, this.place, x, z, this.turn);
-    if (!chk.ok) { sfx.play('warn'); this.notify(chk.reason || 'امکان ساخت اینجا نیست', 'warn'); return; }
-    this.sim.place(0, this.place, x, z, this.turn);
-    sfx.play('place');
-    this.updateGhost();
-    this.emit();
-  }
-
-  updateGhost() {
-    if (!this.sim || !this.place || !this.hover) { this.engine?.clearGhosts(); return; }
-    const def = BUILDINGS[this.place];
-    if (this.drag.kind === 'line' && def.lineBuild) {
-      const pts = lineTiles(this.drag.gx, this.drag.gz, Math.floor(this.hover.x), Math.floor(this.hover.z));
-      let okCount = 0;
-      const list = pts.map(([x, z]) => {
-        const ok = this.sim!.canPlace(0, this.place!, x, z, this.turn).ok;
-        if (ok) okCount++;
-        return { type: this.place!, x, z, turn: this.turn, ok };
+    if (
+      patch.aiEnabled !== undefined ||
+      patch.aiModel !== undefined ||
+      patch.aiKey !== undefined ||
+      patch.aiEndpoint !== undefined
+    ) {
+      this.brain.updateConfig({
+        aiEnabled: this.settings.aiEnabled,
+        model: this.settings.aiModel,
+        apiKey: this.settings.aiKey,
+        endpoint: this.settings.aiEndpoint,
       });
-      const totalCost = formatScaledCost(def.cost, Math.max(1, okCount));
-      const affordable = this.canAffordCount(def.cost, okCount);
-      this.engine.setGhosts(list, {
-        x: this.hover.x, z: this.hover.z,
-        text: okCount > 0 ? `${okCount}× ${def.name} (${totalCost})` : 'امکان ساخت این ردیف نیست',
-        ok: okCount > 0 && affordable,
-      });
-      return;
     }
-    const [w, d] = this.sim.dims(def, this.turn);
-    const x = Math.round(this.hover.x - w / 2), z = Math.round(this.hover.z - d / 2);
-    const chk = this.sim.canPlace(0, this.place, x, z, this.turn);
-    const costStr = formatScaledCost(def.cost, 1);
-    this.engine.setGhosts(
-      [{ type: this.place, x, z, turn: this.turn, ok: chk.ok }],
-      { x: x + w / 2, z: z + d / 2, text: chk.ok ? `${def.name} (${costStr})` : (chk.reason || 'غیرمجاز'), ok: chk.ok },
-    );
+    this.pushUI();
   }
 
-  private canAffordCount(cost: Cost, n: number): boolean {
-    if (!this.sim) return false;
-    const stock = this.sim.teams[0].res;
-    for (const [k, v] of Object.entries(cost)) {
-      if ((stock[k as Res] || 0) < (v as number) * n) return false;
-    }
-    return true;
-  }
-
-  tapSelect(cx: number, cy: number, shift: boolean, touch: boolean) {
+  private applyTodMode(mode: TodMode) {
     if (!this.sim) return;
-    const now = performance.now();
-    const u = this.engine.unitAt(cx, cy, (x) => x.team === 0 && UNITS[x.type].role !== 'civil', touch ? 30 : 22);
-    if (u) {
-      const isDouble = now - this.lastTap.t < 380 && this.lastTap.uid === u.id;
-      this.lastTap = { t: now, x: cx, y: cy, uid: u.id };
-      if (isDouble) {
-        // Double-click/tap selects all friendly units of the same type!
-        if (!shift) this.selected.clear();
-        for (const o of this.sim.U.values()) {
-          if (o.team === 0 && o.mode !== 'dead' && o.type === u.type) this.selected.add(o.id);
-        }
-        this.notify(`همه ${UNITS[u.type].name}ها انتخاب شدند (${this.selected.size})`, 'info');
-      } else {
-        if (!shift) this.selected.clear();
-        this.selected.add(u.id);
-      }
-      this.selBuilding = 0; sfx.play('click'); this.emit(); return;
-    }
-
-    const g = this.engine.groundAt(cx, cy);
-    if (g) {
-      const tx = Math.floor(g.x), tz = Math.floor(g.z);
-      const id = this.sim.map.inb(tx, tz) ? this.sim.occ[tz * this.sim.N + tx] : 0;
-      const b = id ? this.sim.B.get(id) : null;
-      if (b) {
-        if (touch && this.selected.size && this.sim.hostile(0, b.team)) {
-          this.issueOrder(cx, cy, false); return;
-        }
-        this.selBuilding = b.id; this.selected.clear(); sfx.play('click'); this.emit(); return;
-      }
-      if (touch && this.selected.size) { this.issueOrder(cx, cy, false); return; }
-    }
-    if (!shift) { this.selected.clear(); this.selBuilding = 0; this.emit(); }
+    if (mode === 'day') this.sim.tod = 0.44;
+    else if (mode === 'golden') this.sim.tod = 0.72;
+    else if (mode === 'night') this.sim.tod = 0.93;
   }
 
-  issueOrder(cx: number, cy: number, amove: boolean) {
-    if (!this.sim || !this.selected.size) return;
-    const ids = Array.from(this.selected);
-    const eu = this.engine.unitAt(cx, cy, (x) => this.sim!.hostile(0, x.team), 28);
-    if (eu) {
-      this.sim.orderAttack(ids, eu.id, 0);
-      this.engine.addCmdPing(eu.x, eu.z, '#f87171');
-      sfx.play('order');
-      return;
+  async manualSave() {
+    if (!this.sim) return;
+    try {
+      await saveSlot('auto', this.sim, 'قلمرو خورشید');
+      saveBrainState(this.sim.map.seed, this.brain.toJSON());
+      this.notify('وضعیت قلمرو و گفتگوها ذخیره شد', 'ok');
+    } catch {
+      this.notify('خطا در ذخیره محلی', 'err');
     }
-    const g = this.engine.groundAt(cx, cy); if (!g) return;
-    const tx = Math.floor(g.x), tz = Math.floor(g.z);
-    const id = this.sim.map.inb(tx, tz) ? this.sim.occ[tz * this.sim.N + tx] : 0;
-    const b = id ? this.sim.B.get(id) : null;
-    if (b && this.sim.hostile(0, b.team)) {
-      this.sim.orderAttack(ids, 0, b.id);
-      const c = this.sim.center(b);
-      this.engine.addCmdPing(c.x, c.z, '#f87171');
-      sfx.play('order');
-      return;
-    }
-    this.sim.orderMove(ids, g.x, g.z, amove ? 'amove' : 'move');
-    this.engine.addCmdPing(g.x, g.z, amove ? '#f59e0b' : '#4ade80');
-    sfx.play('order');
   }
 
-  // ───────────────────────── smart Persian advisor hint ─────────────────────────
-  private computeAdvisor(): HudSnap['advisor'] {
-    if (!this.settings.showTips || !this.sim || this.phase !== 'playing' || this.sim.state !== 'playing') return null;
-    const t = this.sim.teams[0], st = this.sim.st[0];
-    if (!t || !st) return null;
+  /** Sole player interaction: negotiate, propose, order, and persuade the AI King! */
+  async sendChat(text: string) {
+    const clean = text.trim();
+    if (!clean || this.kingTyping || !this.sim) return;
+    this.audio.init();
+    this.lastChatReal = performance.now();
+    this.kingTyping = true;
+    this.pushUI();
 
-    // Urgent warnings first
-    if (t.hunger > 12) return { text: '⚠ قحطی! فوراً باغ سیب، مزرعه گندم/نانوایی بسازید یا از بازار غذا بخرید.', tone: 'warn' };
-    if (t.thirst) return { text: '💧 کمبود آب! یک چاه آب بسازید تا محبوبیت حفظ شود و آتش‌سوزی مهار گردد.', tone: 'warn' };
-    let burning = 0;
-    for (const b of this.sim.B.values()) if (b.team === 0 && b.burn > 0) burning++;
-    if (burning > 0) return { text: '🔥 ساختمان در حال سوختن است! چاه آب و تعمیر سریع را فراموش نکنید.', tone: 'warn' };
-    if (t.popularity < 42) return { text: '😟 محبوبیت پایین است! مالیات را کم کنید، جیره را افزایش دهید یا کاروانسرا بسازید.', tone: 'warn' };
-    if (st.peasants >= st.housing && st.jobsOpen > 0) return { text: '🏠 مسکن پر شده! کلبه جدید بسازید تا شهروندان بیشتری وارد قلعه شوند.', tone: 'tip' };
+    try {
+      const snap = getKingdomSnapshot(this.sim);
+      const result = await this.brain.sendPlayerMessage(clean, snap, this.sim.time);
+      if (this.destroyed) return;
 
-    // Early progression tips (gentle & useful)
-    if (this.sim.time < 420) {
-      let wc = 0, q = 0, foodB = 0, mil = 0;
-      for (const b of this.sim.B.values()) {
-        if (b.team !== 0) continue;
-        if (b.type === 'woodcutter') wc++;
-        else if (b.type === 'quarry') q++;
-        else if (['orchard', 'wheat', 'bakery', 'hunter', 'dairy'].includes(b.type)) foodB++;
-        else if (['barracks', 'mercenary'].includes(b.type)) mil++;
+      // Execute every approved / compromised decree directly in the real 3D simulation!
+      const executed: ExecutedAction[] = [];
+      for (const act of result.actions) {
+        executed.push(executeKingdomAction(this.sim, act));
       }
-      if (wc === 0) return { text: '💡 قدم ۱: از دسته «تولید»، کلبه چوب‌بر کنار درختان بسازید.', tone: 'tip' };
-      if (foodB === 0) return { text: '💡 قدم ۲: از دسته «غذا»، باغ سیب یا شکارچی کنار واحه بسازید.', tone: 'tip' };
-      if (q === 0) return { text: '💡 قدم ۳: معدن سنگ روی رگه‌های سنگی بسازید تا دیوار و برج بکشید.', tone: 'tip' };
-      if (mil === 0) return { text: '💡 قدم ۴: سربازخانه یا اردوگاه مزدوران بسازید و برای دفاع سپاه بگیرید.', tone: 'tip' };
+
+      this.brain.recordKingReply(result, executed, this.sim.time, this.chatOpen);
+      saveBrainState(this.sim.map.seed, this.brain.toJSON());
+
+      // Pop King's 3D speech bubble & nearby citizen reaction bubbles!
+      if (result.kingBubble) {
+        this.spawnKingBubble(result.kingBubble, 8.5, !this.chatOpen);
+      }
+      if (result.citizens.length) {
+        this.spawnCitizenBubbles(result.citizens);
+      }
+
+      // Subtle royal sound feedback matching verdict
+      if (result.verdict === 'APPROVED') this.audio.play('good', 0.45);
+      else if (result.verdict === 'COMPROMISE') this.audio.play('order', 0.5);
+      else if (result.verdict === 'VETOED') this.audio.play('warn', 0.35);
+
+      // Gentle camera peek if a single iconic action got placed while chat is open
+      const firstFocus = executed.find((x) => x.focusX !== undefined && x.focusZ !== undefined);
+      if (firstFocus && firstFocus.focusX !== undefined && firstFocus.focusZ !== undefined) {
+        this.engine.setView(firstFocus.focusX, firstFocus.focusZ);
+        this.userOrbitPauseT = 10;
+      }
+    } finally {
+      this.kingTyping = false;
+      this.pushUI();
     }
-    return null;
   }
 
-  // ───────────────────────── snapshot ─────────────────────────
-  emit() {
-    const sim = this.sim;
-    const isPlay = this.phase === 'playing' && !!sim;
-    const selUnits: HudSnap['selUnits'] = [];
-    if (isPlay && sim) {
-      for (const id of Array.from(this.selected)) {
-        const u = sim.U.get(id);
-        if (!u || u.mode === 'dead') this.selected.delete(id);
-        else selUnits.push({ id: u.id, type: u.type, hp: u.hp, maxHp: u.maxHp, kills: u.kills, stance: u.stance });
+  private spawnKingBubble(text: string, dur = 7.5, showSubtitle = true) {
+    if (!this.sim || !this.engine) return;
+    const king = [...this.sim.U.values()].find((u) => u.team === 0 && u.type === 'king' && u.mode !== 'dead');
+    const k = this.sim.keepOf(0);
+    const x = king ? king.x : k ? k.x + 1.5 : this.sim.N * 0.5;
+    const z = king ? king.z : k ? k.z + 3 : this.sim.N * 0.5;
+    this.engine.addBubble(king?.id ?? -1, x, z, 'سلطان فرهاد شاه', text, true, dur);
+    if (showSubtitle) {
+      this.subtitle = { id: this.subSeq++, speaker: '👑 سلطان فرهاد شاه', text, isKing: true };
+      this.subtitleT = 6.2;
+    }
+  }
+
+  private spawnCitizenBubbles(lines: CitizenLine[]) {
+    if (!this.sim || !this.engine) return;
+    const workers = [...this.sim.U.values()].filter((u) => u.team === 0 && u.type === 'peasant' && u.mode !== 'dead');
+    const soldiers = [...this.sim.U.values()].filter((u) => u.team === 0 && u.type !== 'peasant' && u.type !== 'king' && u.mode !== 'dead');
+    for (const line of lines) {
+      const pool = line.role === 'soldier' ? (soldiers.length ? soldiers : workers) : workers;
+      if (!pool.length) continue;
+      const u = pool[Math.floor(Math.random() * pool.length)];
+      this.engine.addBubble(u.id, u.x, u.z, line.speaker, line.text, false, 6.4);
+    }
+  }
+
+  private async triggerAutonomousPulse(wantsProactive: boolean) {
+    if (!this.sim || this.kingTyping || this.paused) return;
+    const snap = getKingdomSnapshot(this.sim);
+    const res = await this.brain.autonomousPulse(snap, wantsProactive);
+    if (!res || this.destroyed) return;
+
+    if (res.kingLine) {
+      this.spawnKingBubble(res.kingLine, 7.6, !this.chatOpen && !this.hideHud);
+    }
+    if (res.citizens.length) {
+      this.spawnCitizenBubbles(res.citizens);
+    }
+    for (const act of res.actions) {
+      executeKingdomAction(this.sim, act);
+    }
+    if (res.proactiveMessage) {
+      this.brain.recordProactive(res.proactiveMessage, this.sim.time, res.modelUsed, res.viaFallback, this.chatOpen);
+      saveBrainState(this.sim.map.seed, this.brain.toJSON());
+      if (!this.chatOpen) {
+        this.subtitle = { id: this.subSeq++, speaker: '👑 پیام جدید پادشاه', text: res.proactiveMessage, isKing: true };
+        this.subtitleT = 7.5;
       }
     }
-    const selStance: Stance = selUnits[0]?.stance || 'aggressive';
-    const b = isPlay && sim && this.selBuilding ? sim.B.get(this.selBuilding) || null : null;
-    if (this.selBuilding && !b) this.selBuilding = 0;
+    this.pushUI();
+  }
 
-    const grpCounts = this.groups.map((g) => {
-      if (!isPlay || !sim) return 0;
-      let n = 0;
-      for (const id of g) { const u = sim.U.get(id); if (u && u.mode !== 'dead') n++; }
-      return n;
+  notify(text: string, kind: 'ok' | 'err' | 'info' = 'info') {
+    this.toast = { text, kind };
+    this.toastT = 3.2;
+    this.pushUI();
+  }
+
+  // ───────────────────────── pure observer camera input ─────────────────────────
+  private isTypingInInput(ev: Event): boolean {
+    const el = ev.target as HTMLElement | null;
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+  }
+
+  private bindInput() {
+    const el = this.engine.overlay;
+    const on = <K extends keyof HTMLElementEventMap>(
+      t: EventTarget,
+      ev: K | string,
+      fn: (e: any) => void,
+      opt?: AddEventListenerOptions,
+    ) => {
+      t.addEventListener(ev, fn, opt);
+      this.cleanups.push(() => t.removeEventListener(ev, fn, opt));
+    };
+
+    on(el, 'contextmenu', (e: MouseEvent) => e.preventDefault());
+
+    on(el, 'mousedown', (e: MouseEvent) => {
+      this.audio.init();
+      if (e.button === 2) {
+        this.dragging = { mode: 'rot', x: e.clientX, y: e.clientY };
+      } else if (e.button === 0 || e.button === 1) {
+        this.dragging = { mode: 'pan', x: e.clientX, y: e.clientY };
+      }
+      this.userOrbitPauseT = 12;
     });
 
-    this.onSnap({
+    on(window, 'mousemove', (e: MouseEvent) => {
+      if (!this.dragging) return;
+      const dx = e.clientX - this.dragging.x;
+      const dy = e.clientY - this.dragging.y;
+      this.dragging.x = e.clientX;
+      this.dragging.y = e.clientY;
+      if (this.dragging.mode === 'rot') {
+        this.engine.rotate(-dx * 0.0065);
+        this.engine.tilt(dy * 0.0045);
+      } else {
+        this.engine.panScreen(dx, dy);
+      }
+      this.userOrbitPauseT = 12;
+    });
+
+    on(window, 'mouseup', () => { this.dragging = null; });
+
+    on(el, 'wheel', (e: WheelEvent) => {
+      e.preventDefault();
+      this.audio.init();
+      this.engine.zoom(e.deltaY > 0 ? 1.1 : 0.91);
+    }, { passive: false });
+
+    // Smooth touch pan + two-finger pinch zoom & rotate
+    on(el, 'touchstart', (e: TouchEvent) => {
+      this.audio.init();
+      for (const tc of Array.from(e.changedTouches)) {
+        this.touches.set(tc.identifier, { x: tc.clientX, y: tc.clientY });
+      }
+      if (this.touches.size === 2) {
+        const [a, b] = [...this.touches.values()];
+        this.pinchDist = Math.hypot(b.x - a.x, b.y - a.y);
+        this.pinchAng = Math.atan2(b.y - a.y, b.x - a.x);
+      }
+      this.userOrbitPauseT = 12;
+    }, { passive: true });
+
+    on(el, 'touchmove', (e: TouchEvent) => {
+      if (!this.touches.size) return;
+      e.preventDefault();
+      if (this.touches.size === 1 && e.changedTouches.length === 1) {
+        const tc = e.changedTouches[0];
+        const prev = this.touches.get(tc.identifier);
+        if (prev) {
+          this.engine.panScreen(tc.clientX - prev.x, tc.clientY - prev.y);
+          prev.x = tc.clientX; prev.y = tc.clientY;
+        }
+      } else if (this.touches.size >= 2) {
+        for (const tc of Array.from(e.changedTouches)) {
+          const p = this.touches.get(tc.identifier);
+          if (p) { p.x = tc.clientX; p.y = tc.clientY; }
+        }
+        const [a, b] = [...this.touches.values()];
+        const nd = Math.hypot(b.x - a.x, b.y - a.y);
+        const na = Math.atan2(b.y - a.y, b.x - a.x);
+        if (this.pinchDist > 8 && nd > 8) {
+          this.engine.zoom(Math.pow(this.pinchDist / nd, 0.92));
+        }
+        let da = na - this.pinchAng;
+        while (da > Math.PI) da -= Math.PI * 2;
+        while (da < -Math.PI) da += Math.PI * 2;
+        this.engine.rotate(da * 0.85);
+        this.pinchDist = nd;
+        this.pinchAng = na;
+      }
+      this.userOrbitPauseT = 12;
+    }, { passive: false });
+
+    const endTouch = (e: TouchEvent) => {
+      for (const tc of Array.from(e.changedTouches)) this.touches.delete(tc.identifier);
+      if (this.touches.size < 2) this.pinchDist = 0;
+    };
+    on(el, 'touchend', endTouch);
+    on(el, 'touchcancel', endTouch);
+
+    // Lightweight viewer shortcuts (strictly ignored when typing inside Royal Chat!)
+    on(window, 'keydown', (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (this.chatOpen) { this.setChatOpen(false); return; }
+        if (this.hideHud) { this.hideHud = false; this.pushUI(); return; }
+      }
+      if (this.isTypingInInput(e)) return;
+      const code = e.code;
+      this.keys.add(code);
+      if (code === 'Space') { e.preventDefault(); this.togglePause(); }
+      else if (code === 'KeyH') { this.toggleHud(); }
+      else if (code === 'KeyC' || code === 'Home') { this.focusCenter(true); }
+      else if (code === 'KeyK') { this.focusKing(); }
+      else if (code === 'KeyO') { this.toggleAutoOrbit(); }
+      else if (code === 'KeyT' || code === 'Enter') { e.preventDefault(); this.setChatOpen(true); }
+      else if (code === 'Digit1') this.setSpeed(1);
+      else if (code === 'Digit2') this.setSpeed(2);
+      else if (code === 'Digit3') this.setSpeed(4);
+    });
+    on(window, 'keyup', (e: KeyboardEvent) => { this.keys.delete(e.code); });
+    on(window, 'blur', () => { this.keys.clear(); this.dragging = null; });
+  }
+
+  // ───────────────────────── main loop ─────────────────────────
+  private loop = (now: number) => {
+    if (this.destroyed) return;
+    this.raf = requestAnimationFrame(this.loop);
+    const dt = Math.min(0.05, Math.max(0.001, (now - this.last) / 1000));
+    this.last = now;
+
+    this.fpsAcc += 1 / dt;
+    this.fpsN++;
+    if (this.fpsN >= 25) {
+      this.fps = Math.round(this.fpsAcc / this.fpsN);
+      this.fpsAcc = 0;
+      this.fpsN = 0;
+    }
+
+    // Keyboard camera pan/rotate
+    let fx = 0, fz = 0;
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) fx -= 1;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) fx += 1;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) fz -= 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) fz += 1;
+    if (fx || fz) {
+      this.engine.panKeys(fx, fz, dt);
+      this.userOrbitPauseT = 10;
+    }
+    if (this.keys.has('KeyQ')) { this.engine.rotate(-dt * 1.15); this.userOrbitPauseT = 10; }
+    if (this.keys.has('KeyE')) { this.engine.rotate(dt * 1.15); this.userOrbitPauseT = 10; }
+
+    // Graceful cinema auto-orbit when user isn't actively dragging
+    if (this.userOrbitPauseT > 0) this.userOrbitPauseT = Math.max(0, this.userOrbitPauseT - dt);
+    if (this.settings.autoOrbit && this.userOrbitPauseT <= 0 && !this.dragging && this.touches.size === 0) {
+      this.engine.orbitStep(dt, 0.048);
+    }
+
+    // Fixed-step living kingdom simulation
+    if (this.sim && !this.paused) {
+      const prevTod = this.sim.tod;
+      this.acc += dt * this.speed;
+      const STEP = 0.05;
+      let sub = 0;
+      this.sim.speed = 1;
+      this.sim.paused = false;
+      while (this.acc >= STEP && sub < 10) {
+        this.sim.step(STEP);
+        this.acc -= STEP;
+        sub++;
+      }
+      if (this.settings.todMode !== 'auto') {
+        this.sim.tod = prevTod;
+        this.applyTodMode(this.settings.todMode);
+      }
+
+      // Autonomous AI King & Citizen chatter pulse (~28s cadence -> respects 30 req/min with huge margin!)
+      this.pulseT -= dt;
+      this.proactiveT -= dt;
+      if (this.pulseT <= 0) {
+        this.pulseT = 26 + Math.random() * 10;
+        const quietLong = performance.now() - this.lastChatReal > 70_000;
+        const wantsProactive = this.proactiveT <= 0 && quietLong;
+        if (wantsProactive) this.proactiveT = 115 + Math.random() * 35;
+        void this.triggerAutonomousPulse(wantsProactive);
+      }
+
+      // Silent background autosave every 90s
+      if (this.settings.autosave) {
+        this.autoSaveT += dt;
+        if (this.autoSaveT >= 90) {
+          this.autoSaveT = 0;
+          saveSlot('auto', this.sim, 'قلمرو خورشید').catch(() => {});
+          saveBrainState(this.sim.map.seed, this.brain.toJSON());
+        }
+      }
+    }
+
+    if (this.toastT > 0) {
+      this.toastT -= dt;
+      if (this.toastT <= 0) { this.toast = null; this.pushUI(); }
+    }
+    if (this.subtitleT > 0) {
+      this.subtitleT -= dt;
+      if (this.subtitleT <= 0) { this.subtitle = null; this.pushUI(); }
+    }
+
+    this.engine.frame(dt);
+
+    this.uiT += dt;
+    if (this.uiT >= 0.45) {
+      this.uiT = 0;
+      this.pushUI();
+    }
+  };
+
+  private pushUI() {
+    const snap = this.sim ? getKingdomSnapshot(this.sim) : null;
+    this.onUI({
       phase: this.phase,
       loadP: this.loadP,
       loadLabel: this.loadLabel,
-      usingFallback: this.lib?.usingFallback ?? false,
-      failedCount: this.lib?.failed.length ?? 0,
-      team: isPlay && sim ? { ...sim.teams[0], res: { ...sim.teams[0].res }, rel: { ...sim.teams[0].rel }, favor: { ...sim.teams[0].favor } } : undefined,
-      stats: isPlay && sim?.st[0] ? { ...sim.st[0], popParts: { ...sim.st[0].popParts } } : undefined,
-      time: sim?.time ?? 0,
-      tod: sim?.tod ?? 0.38,
-      speed: sim?.speed ?? 1,
-      paused: sim?.paused ?? false,
-      state: isPlay && sim ? sim.state : 'playing',
-      drought: (sim?.droughtT ?? 0) > 0,
-      place: this.place,
-      turn: this.turn,
-      amove: this.amove,
-      demolishMode: this.demolishMode,
-      touchMode: this.touchMode,
-      selUnits,
-      selStance,
-      selBuilding: b ? { ...b, queue: b.queue.map((x) => ({ ...x })) } : null,
-      groups: grpCounts,
-      teams: isPlay && sim ? sim.teams.map((t) => ({ ...t, rel: { ...t.rel }, favor: { ...t.favor } })) : [],
-      statsAll: isPlay && sim ? sim.st.map((s) => ({ ...s })) : [],
-      log: isPlay && sim ? sim.log.slice(-24) : [],
-      priceMult: isPlay && sim ? { ...sim.priceMult } : {},
-      slots: this.slots.slice(),
-      settings: { ...this.settings },
-      toast: this.toast,
-      offline: this.offline,
+      usingFallback: this.assets?.usingFallback ?? false,
       fps: this.fps,
-      advisor: this.computeAdvisor(),
-      fullscreen: this.fullscreen,
-      fullscreenSupported: fullscreenAvailable(),
-      standalone: isStandalonePwa(),
-      portrait: this.portrait,
-      canInstall: this.canInstall,
+      speed: this.speed,
+      paused: this.paused,
+      simTime: this.sim?.time ?? 0,
+      seed: this.sim?.map.seed ?? 0,
+      snap,
+      settings: this.settings,
+      chatOpen: this.chatOpen,
+      hideHud: this.hideHud,
+      messages: [...this.brain.messages],
+      respect: this.brain.respect,
+      mood: this.brain.mood,
+      pendingVeto: this.brain.pendingVeto,
+      approvedCount: this.brain.approvedCount,
+      vetoedCount: this.brain.vetoedCount,
+      overturnedCount: this.brain.overturnedCount,
+      unread: this.brain.unread,
+      apiMode: this.brain.apiMode,
+      activeModel: this.brain.activeModel,
+      lastApiError: this.brain.lastError,
+      kingTyping: this.kingTyping,
+      suggestedPrompts: snap ? this.brain.getSuggestedPrompts(snap) : [],
+      subtitle: this.subtitle,
+      toast: this.toast,
     });
   }
 
-  dispose() {
-    this.disposed = true;
+  destroy() {
+    this.destroyed = true;
     cancelAnimationFrame(this.raf);
-    if (this.toastTimer !== null) clearTimeout(this.toastTimer);
     this.unsubSim?.();
-    this.unsubEnv.forEach((fn) => fn());
-    sfx.dispose();
+    for (const f of this.cleanups) f();
     this.engine?.dispose();
+    this.audio.dispose();
   }
 }
-
-function lineTiles(x0: number, z0: number, x1: number, z1: number): [number, number][] {
-  const out: [number, number][] = [];
-  if (Math.abs(x1 - x0) >= Math.abs(z1 - z0)) {
-    const s = x1 >= x0 ? 1 : -1;
-    for (let x = x0; x !== x1 + s && out.length < 48; x += s) out.push([x, z0]);
-    const sz = z1 >= z0 ? 1 : -1;
-    for (let z = z0 + sz; z !== z1 + sz && out.length < 48; z += sz) out.push([x1, z]);
-  } else {
-    const sz = z1 >= z0 ? 1 : -1;
-    for (let z = z0; z !== z1 + sz && out.length < 48; z += sz) out.push([x0, z]);
-    const s = x1 >= x0 ? 1 : -1;
-    for (let x = x0 + s; x !== x1 + s && out.length < 48; x += s) out.push([x, z1]);
-  }
-  return out;
-}
-
-function formatScaledCost(cost: Cost, mult: number): string {
-  const parts: string[] = [];
-  for (const [k, v] of Object.entries(cost)) {
-    const r = RES_INFO[k as Res];
-    if (r) parts.push(`${(v as number) * mult}${r.icon}`);
-  }
-  return parts.join(' ');
-}
-
-export { DEFAULT_SETTINGS };
-export type { Unit };

@@ -107,23 +107,47 @@ export function generateMap(size: number, seed: number, teams: number): GameMap 
   const m = new GameMap(size, seed);
   const rnd = mulberry(seed);
   const N = size, W = N + 1;
-  const S = [[0.2, 0.78], [0.8, 0.22], [0.2, 0.22], [0.8, 0.78]];
-  for (let i = 0; i < teams; i++) m.starts.push({ x: Math.round(S[i][0] * N), z: Math.round(S[i][1] * N) });
+  const solo = teams === 1;
+  if (solo) {
+    // Single living kingdom centered squarely at the heart of the land!
+    m.starts.push({ x: Math.round(N * 0.5), z: Math.round(N * 0.5) });
+    const baseAngles = [Math.PI * 0.25, Math.PI * 0.75, Math.PI * 1.25, Math.PI * 1.75];
+    for (const ba of baseAngles) {
+      const a = ba + (rnd() - 0.5) * 0.28;
+      const d = 16.5 + rnd() * 3.5;
+      m.oases.push({
+        x: Math.min(N - 9, Math.max(9, N * 0.5 + Math.cos(a) * d)),
+        z: Math.min(N - 9, Math.max(9, N * 0.5 + Math.sin(a) * d)),
+        r: 2.9 + rnd() * 0.9,
+      });
+    }
+    for (let i = 0; i < 3; i++) {
+      const a = rnd() * Math.PI * 2;
+      const d = N * 0.34 + rnd() * (N * 0.08);
+      m.oases.push({
+        x: Math.min(N - 8, Math.max(8, N * 0.5 + Math.cos(a) * d)),
+        z: Math.min(N - 8, Math.max(8, N * 0.5 + Math.sin(a) * d)),
+        r: 2.2 + rnd() * 1.2,
+      });
+    }
+  } else {
+    const S = [[0.2, 0.78], [0.8, 0.22], [0.2, 0.22], [0.8, 0.78]];
+    for (let i = 0; i < teams; i++) m.starts.push({ x: Math.round(S[i][0] * N), z: Math.round(S[i][1] * N) });
 
-  // Oases: one lush oasis guaranteed near each keep, one central strategic grand oasis, plus wild springs
-  for (const s of m.starts) {
-    const cx = N / 2 - s.x, cz = N / 2 - s.z;
-    const a = Math.atan2(cz, cx) + (rnd() - 0.5) * 1.35, d = 11.5 + rnd() * 2.2;
-    m.oases.push({
-      x: Math.min(N - 8, Math.max(8, s.x + Math.cos(a) * d)),
-      z: Math.min(N - 8, Math.max(8, s.z + Math.sin(a) * d)),
-      r: 3.1 + rnd() * 0.8,
-    });
-  }
-  // Central oasis landmark
-  m.oases.push({ x: N * 0.5 + (rnd() - 0.5) * 8, z: N * 0.5 + (rnd() - 0.5) * 8, r: 3.6 + rnd() * 1.1 });
-  for (let i = 0; i < 2 + Math.floor(N / 44); i++) {
-    m.oases.push({ x: 9 + rnd() * (N - 18), z: 9 + rnd() * (N - 18), r: 2.2 + rnd() * 1.5 });
+    // Oases: one lush oasis guaranteed near each keep, one central strategic grand oasis, plus wild springs
+    for (const s of m.starts) {
+      const cx = N / 2 - s.x, cz = N / 2 - s.z;
+      const a = Math.atan2(cz, cx) + (rnd() - 0.5) * 1.35, d = 11.5 + rnd() * 2.2;
+      m.oases.push({
+        x: Math.min(N - 8, Math.max(8, s.x + Math.cos(a) * d)),
+        z: Math.min(N - 8, Math.max(8, s.z + Math.sin(a) * d)),
+        r: 3.1 + rnd() * 0.8,
+      });
+    }
+    m.oases.push({ x: N * 0.5 + (rnd() - 0.5) * 8, z: N * 0.5 + (rnd() - 0.5) * 8, r: 3.6 + rnd() * 1.1 });
+    for (let i = 0; i < 2 + Math.floor(N / 44); i++) {
+      m.oases.push({ x: 9 + rnd() * (N - 18), z: 9 + rnd() * (N - 18), r: 2.2 + rnd() * 1.5 });
+    }
   }
 
   // Sculpt wind-swept desert dunes + flat-topped sandstone mesas + keep plateaus + oasis basins
@@ -132,13 +156,12 @@ export function generateMap(size: number, seed: number, teams: number): GameMap 
     let h = (fbm(x * 0.032, z * 0.032, seed) - 0.47) * 4.8 + (fbm(x * 0.09 + 50, z * 0.09, seed + 5) - 0.5) * 1.1 + duneWave;
     const mesa = fbm(x * 0.048 + 200, z * 0.048 + 200, seed + 9);
     if (mesa > 0.64) {
-      // stepped desert mesa look
       const mVal = Math.min(1, (mesa - 0.64) * 5.2);
       h += smoothstep(0, 0.65, mVal) * 4.6;
     }
     for (const s of m.starts) {
       const d = Math.hypot(x - s.x, z - s.z);
-      h += (0.85 - h) * smoothstep(13, 6.5, d);
+      h += (0.85 - h) * smoothstep(solo ? 18 : 13, solo ? 10.5 : 6.5, d);
     }
     for (const o of m.oases) {
       const d = Math.hypot(x - o.x, z - o.z);
@@ -172,18 +195,19 @@ export function generateMap(size: number, seed: number, teams: number): GameMap 
   }
 
   // Keep zones: dry, flat, buildable
+  const flatR = solo ? 13 : 10;
   for (const s of m.starts) {
-    for (let z = s.z - 10; z <= s.z + 10; z++) for (let x = s.x - 10; x <= s.x + 10; x++) {
-      if (!m.inb(x, z) || Math.hypot(x - s.x, z - s.z) > 10) continue;
+    for (let z = s.z - flatR; z <= s.z + flatR; z++) for (let x = s.x - flatR; x <= s.x + flatR; x++) {
+      if (!m.inb(x, z) || Math.hypot(x - s.x, z - s.z) > flatR) continue;
       const i = m.idx(x, z), t = m.t[i];
       if (t === T.Rock || t === T.Cliff || t === T.Water || t === T.Iron) { m.t[i] = T.Scrub; m.dep[i] = 0; }
     }
   }
 
-  // Winding desert caravan roads connecting keeps toward the center oasis & neighbors
-  const paintRoad = (ax: number, az: number, bx: number, bz: number) => {
-    const mx = (ax + bx) * 0.5 + (rnd() - 0.5) * N * 0.16;
-    const mz = (az + bz) * 0.5 + (rnd() - 0.5) * N * 0.16;
+  // Winding desert caravan roads connecting keeps (or 4 imperial horizon roads in solo center mode)
+  const paintRoad = (ax: number, az: number, bx: number, bz: number, bend = 0.16) => {
+    const mx = (ax + bx) * 0.5 + (rnd() - 0.5) * N * bend;
+    const mz = (az + bz) * 0.5 + (rnd() - 0.5) * N * bend;
     const steps = Math.ceil(Math.hypot(bx - ax, bz - az) * 2.5);
     for (let s = 0; s <= steps; s++) {
       const u = s / Math.max(1, steps);
@@ -203,10 +227,18 @@ export function generateMap(size: number, seed: number, teams: number): GameMap 
       }
     }
   };
-  for (let i = 0; i < m.starts.length; i++) {
-    for (let j = i + 1; j < m.starts.length; j++) {
-      if (m.starts.length <= 3 || j === i + 1 || (i === 0 && j === 3)) {
-        paintRoad(m.starts[i].x, m.starts[i].z, m.starts[j].x, m.starts[j].z);
+  if (solo) {
+    const s = m.starts[0];
+    paintRoad(s.x, s.z, s.x, 3, 0.06);
+    paintRoad(s.x, s.z, s.x, N - 4, 0.06);
+    paintRoad(s.x, s.z, 3, s.z, 0.06);
+    paintRoad(s.x, s.z, N - 4, s.z, 0.06);
+  } else {
+    for (let i = 0; i < m.starts.length; i++) {
+      for (let j = i + 1; j < m.starts.length; j++) {
+        if (m.starts.length <= 3 || j === i + 1 || (i === 0 && j === 3)) {
+          paintRoad(m.starts[i].x, m.starts[i].z, m.starts[j].x, m.starts[j].z);
+        }
       }
     }
   }
@@ -230,9 +262,10 @@ export function generateMap(size: number, seed: number, teams: number): GameMap 
     }
   };
   for (const s of m.starts) {
-    ring(s, 14.5, T.Rock, 2.5, 360);
-    ring(s, 19.5, T.Iron, 2.0, 300);
-    ring(s, 23, T.Rock, 2.1, 320);
+    ring(s, solo ? 15.5 : 14.5, T.Rock, solo ? 2.8 : 2.5, solo ? 600 : 360);
+    ring(s, solo ? 20.5 : 19.5, T.Iron, solo ? 2.4 : 2.0, solo ? 520 : 300);
+    ring(s, solo ? 24.5 : 23, T.Rock, solo ? 2.5 : 2.1, solo ? 550 : 320);
+    if (solo) ring(s, 27, T.Iron, 2.2, 480);
   }
   for (let i = 0; i < 4; i++) cluster(8 + rnd() * (N - 16), 8 + rnd() * (N - 16), 2.1, T.Rock, 300);
   for (let i = 0; i < 3; i++) cluster(8 + rnd() * (N - 16), 8 + rnd() * (N - 16), 1.8, T.Iron, 280);
