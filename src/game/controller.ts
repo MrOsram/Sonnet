@@ -55,6 +55,8 @@ export interface UIState {
   suggestedPrompts: SuggestedPrompt[];
   subtitle: SubtitleItem | null;
   toast: { text: string; kind: 'ok' | 'err' | 'info' } | null;
+  bootError: string | null;
+  contextLost: boolean;
 }
 
 export class Controller {
@@ -100,6 +102,9 @@ export class Controller {
   private phase: UIState['phase'] = 'loading';
   private loadP = 0;
   private loadLabel = 'آماده‌سازی قلمرو خورشید...';
+  private bootError: string | null = null;
+  private contextLost = false;
+  private lastSaveReal = 0;
   private destroyed = false;
   private unsubSim: (() => void) | null = null;
   private cleanups: (() => void)[] = [];
@@ -119,55 +124,92 @@ export class Controller {
   }
 
   private async boot() {
+    this.bootError = null;
     this.pushUI();
-    this.assets = await AssetLib.load((p, label) => {
-      this.loadP = p;
-      this.loadLabel = label;
-      this.pushUI();
-    }, this.settings.quality === 'high' ? 8 : this.settings.quality === 'medium' ? 4 : 2);
-    if (this.destroyed) return;
-
-    const canvas = document.createElement('canvas');
-    const overlay = document.createElement('canvas');
-    for (const cv of [canvas, overlay]) {
-      cv.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;';
-    }
-    this.host.innerHTML = '';
-    this.host.appendChild(canvas);
-    this.host.appendChild(overlay);
-
-    this.engine = new Engine(canvas, overlay, this.assets, QUALITY[this.settings.quality] || QUALITY.high);
-    const ro = new ResizeObserver(() => {
-      this.engine.resize(this.host.clientWidth, this.host.clientHeight);
-    });
-    ro.observe(this.host);
-    this.cleanups.push(() => ro.disconnect());
-    this.engine.resize(this.host.clientWidth || window.innerWidth, this.host.clientHeight || window.innerHeight);
-    this.engine.showFloats = this.settings.showFloats;
-    this.engine.showBubbles = this.settings.showBubbles;
-    this.bindInput();
-
-    // Resume saved solo living kingdom if present, otherwise generate a fresh centered oasis realm!
-    let resumed = false;
     try {
-      const saved = await loadSlot('auto');
-      if (saved && saved.teams.length === 1 && saved.teams[0].alive) {
-        this.attachSim(saved, true);
-        const savedBrain = loadBrainState(saved.map.seed);
-        if (savedBrain) this.brain.fromJSON(savedBrain);
-        resumed = true;
+      this.assets = await AssetLib.load((p, label) => {
+        this.loadP = p;
+        this.loadLabel = label;
+        this.pushUI();
+      }, this.settings.quality === 'high' ? 8 : this.settings.quality === 'medium' ? 4 : 2);
+      if (this.destroyed) return;
+
+      const canvas = document.createElement('canvas');
+      const overlay = document.createElement('canvas');
+      for (const cv of [canvas, overlay]) {
+        cv.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;';
       }
-    } catch { /* fresh start */ }
+      this.host.innerHTML = '';
+      this.host.appendChild(canvas);
+      this.host.appendChild(overlay);
 
-    if (!resumed) {
-      const seed = Math.floor(1000 + Math.random() * 89000);
-      this.startFreshRealm(seed, false);
+      this.engine = new Engine(canvas, overlay, this.assets, QUALITY[this.settings.quality] || QUALITY.high);
+      this.engine.onContextChange = (lost) => {
+        this.contextLost = lost;
+        if (!lost) this.last = performance.now();
+        this.pushUI();
+      };
+      const ro = new ResizeObserver(() => {
+        this.engine.resize(this.host.clientWidth, this.host.clientHeight);
+      });
+      ro.observe(this.host);
+      this.cleanups.push(() => ro.disconnect());
+
+      const onVis = () => {
+        if (document.hidden) {
+          this.keys.clear();
+          this.dragging = null;
+          this.touches.clear();
+          this.acc = 0;
+          const nowMs = Date.now();
+          if (this.phase === 'playing' && this.sim && this.settings.autosave && nowMs - this.lastSaveReal > 15_000) {
+            this.lastSaveReal = nowMs;
+            saveSlot('auto', this.sim, 'قلمرو خورشید').catch(() => {});
+            saveBrainState(this.sim.map.seed, this.brain.toJSON());
+          }
+        } else {
+          this.last = performance.now();
+          this.acc = 0;
+        }
+      };
+      document.addEventListener('visibilitychange', onVis);
+      this.cleanups.push(() => document.removeEventListener('visibilitychange', onVis));
+
+      this.engine.resize(this.host.clientWidth || window.innerWidth, this.host.clientHeight || window.innerHeight);
+      this.engine.showFloats = this.settings.showFloats;
+      this.engine.showBubbles = this.settings.showBubbles;
+      this.bindInput();
+
+      // Resume saved solo living kingdom if present, otherwise generate a fresh centered oasis realm!
+      let resumed = false;
+      try {
+        const saved = await loadSlot('auto');
+        if (saved && saved.teams.length === 1 && saved.teams[0].alive) {
+          this.attachSim(saved, true);
+          const savedBrain = loadBrainState(saved.map.seed);
+          if (savedBrain) this.brain.fromJSON(savedBrain);
+          resumed = true;
+        }
+      } catch { /* fresh start */ }
+
+      if (!resumed) {
+        const seed = Math.floor(1000 + Math.random() * 89000);
+        this.startFreshRealm(seed, false);
+      }
+
+      this.lastSaveReal = Date.now();
+      this.phase = 'playing';
+      this.pushUI();
+      this.last = performance.now();
+      this.loop(this.last);
+    } catch (err) {
+      if (this.destroyed) return;
+      const msg = err instanceof Error ? err.message : '';
+      this.bootError = /webgl|context/i.test(msg)
+        ? 'شتاب‌دهنده گرافیکی WebGL در این مرورگر در دسترس نیست. لطفاً شتاب سخت‌افزاری را فعال کرده یا صفحه را بازآوری کنید.'
+        : 'خطا در بارگذاری دنیای سه‌بعدی قلمرو. لطفاً اتصال یا حافظه مرورگر را بررسی کرده و دوباره تلاش کنید.';
+      this.pushUI();
     }
-
-    this.phase = 'playing';
-    this.pushUI();
-    this.last = performance.now();
-    this.loop(this.last);
   }
 
   private attachSim(sim: Sim, keepOrbit = false) {
@@ -638,15 +680,19 @@ export class Controller {
   private loop = (now: number) => {
     if (this.destroyed) return;
     this.raf = requestAnimationFrame(this.loop);
-    const dt = Math.min(0.05, Math.max(0.001, (now - this.last) / 1000));
+    const rawDt = (now - this.last) / 1000;
     this.last = now;
+    if (this.contextLost) return;
+    const dt = Math.min(0.05, Math.max(0.001, rawDt));
 
-    this.fpsAcc += 1 / dt;
-    this.fpsN++;
-    if (this.fpsN >= 25) {
-      this.fps = Math.round(this.fpsAcc / this.fpsN);
-      this.fpsAcc = 0;
-      this.fpsN = 0;
+    if (rawDt > 0 && rawDt < 0.5) {
+      this.fpsAcc += 1 / dt;
+      this.fpsN++;
+      if (this.fpsN >= 25) {
+        this.fps = Math.round(this.fpsAcc / this.fpsN);
+        this.fpsAcc = 0;
+        this.fpsN = 0;
+      }
     }
 
     // Keyboard camera pan/rotate (disabled inside Royal Audience dialogue screen)
@@ -709,6 +755,7 @@ export class Controller {
         this.autoSaveT += dt;
         if (this.autoSaveT >= 90) {
           this.autoSaveT = 0;
+          this.lastSaveReal = Date.now();
           saveSlot('auto', this.sim, 'قلمرو خورشید').catch(() => {});
           saveBrainState(this.sim.map.seed, this.brain.toJSON());
         }
@@ -765,6 +812,8 @@ export class Controller {
       suggestedPrompts: snap ? this.brain.getSuggestedPrompts(snap) : [],
       subtitle: this.subtitle,
       toast: this.toast,
+      bootError: this.bootError,
+      contextLost: this.contextLost,
     });
   }
 

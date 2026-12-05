@@ -184,7 +184,12 @@ function think(sim: Sim, t: Team, a: AiState) {
       if (!sim.canAfford(t.id, BUILDINGS[w.type].cost)) break;
       const ok = sim.canPlace(t.id, w.type, w.x, w.z, w.turn, false);
       if (ok.ok) { sim.place(t.id, w.type, w.x, w.z, w.turn); w.done = true; if (++placed >= 5 * wallDrive + 2) break; }
-      else if (ok.reason !== 'منابع کافی نیست') w.done = true;
+      else {
+        const r = ok.reason || '';
+        if (!r.includes('منابع کافی نیست') && !r.includes('خارج از قلمرو') && !r.includes('درخت مانع است')) {
+          w.done = true;
+        }
+      }
     }
   }
 
@@ -433,6 +438,7 @@ interface SoloState extends AiState {
   patrolT: number;
   kingT: number;
   wallQuota: number;
+  fortTick?: number;
   lastNewX?: number;
   lastNewZ?: number;
   recentEvents: string[];
@@ -574,8 +580,8 @@ function ensureMaterialsViaMarket(sim: Sim, cost: Partial<Record<Res, number>>):
 function tryFortifyBatch(sim: Sim, a: SoloState, maxSegs: number): number {
   const R = sim.teams[0].res;
   if (!a.walls) a.walls = planCenterFortress(sim, 0, a.D);
-  if (R.stone < 20 && R.gold > 240 && countDone(sim, 0, 'market') > 0) {
-    sim.trade(0, 'stone', 20, true);
+  if (R.stone < 30 && R.gold > 260 && countDone(sim, 0, 'market') > 0) {
+    sim.trade(0, 'stone', 25, true);
   }
   let placed = 0;
   for (const w of a.walls) {
@@ -594,8 +600,14 @@ function tryFortifyBatch(sim: Sim, a: SoloState, maxSegs: number): number {
         a.lastNewZ = b.z + def.fp[1] * 0.5;
       }
     } else {
-      // Only permanently skip if terrain/building blocks it, not transient low-gold/stock
-      w.done = true;
+      // Only permanently skip truly unbuildable tiles; retry transient blockers
+      // (out-of-territory before expansion, temporary low gold/stock, or unchopped trees).
+      const r = chk.reason || '';
+      const isTransient =
+        r.includes('منابع کافی نیست') ||
+        r.includes('خارج از قلمرو') ||
+        r.includes('درخت مانع است');
+      if (!isTransient) w.done = true;
     }
   }
   return placed;
@@ -751,10 +763,16 @@ export function autoKingdomHook(sim: Sim, dt: number) {
     ['engineers', 1],
   ];
 
-  // Interleave symmetrical 4-gate stone fortress ring once the oasis village matures!
-  if ((bTotal >= 14 || a.focus === 'defense') && R.stone >= 18 && Math.random() < (a.focus === 'defense' ? 0.65 : 0.35)) {
-    const segs = a.focus === 'defense' ? 6 : 3;
-    if (tryFortifyBatch(sim, a, segs) > 0) return;
+  // Deterministic interleaving of the symmetrical 4-gate stone fortress ring once the oasis matures!
+  // Also trigger when treasury is healthy so tryFortifyBatch can purchase stone via the market (fixes stone<18 deadlock).
+  const canFundWalls = R.stone >= 14 || (R.gold > 320 && countDone(sim, 0, 'market') > 0);
+  if ((bTotal >= 14 || a.focus === 'defense') && canFundWalls) {
+    a.fortTick = (a.fortTick || 0) + 1;
+    const cadence = a.focus === 'defense' ? 2 : 3;
+    if (a.fortTick % cadence === 0) {
+      const segs = a.focus === 'defense' ? 6 : 4;
+      if (tryFortifyBatch(sim, a, segs) > 0) return;
+    }
   }
 
   // Prioritize housing immediately if near capacity
@@ -828,6 +846,7 @@ function tickGarrisonPatrol(sim: Sim, a: SoloState) {
     const wz = Math.max(4, Math.min(sim.N - 4, wp.z + (Math.random() - 0.5) * 3));
     if (isTileWalkable(sim, Math.floor(wx), Math.floor(wz))) {
       u.order = 'guard'; u.mode = 'move';
+      u.ox = wx; u.oz = wz;
       sim.goTo(u, wx, wz);
     }
   }
@@ -859,6 +878,8 @@ function tickKingStroll(sim: Sim, a: SoloState) {
   if (Math.hypot(dx - king.x, dz - king.z) > 1.5 && isTileWalkable(sim, Math.floor(dx), Math.floor(dz))) {
     king.order = 'guard';
     king.mode = 'move';
+    king.ox = dx;
+    king.oz = dz;
     sim.goTo(king, dx, dz);
   }
 }
@@ -1061,14 +1082,17 @@ export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedA
       const soldiers = [...sim.U.values()].filter((u) => u.team === 0 && u.type !== 'peasant' && u.mode !== 'dead');
       soldiers.forEach((u, idx) => {
         if (u.type === 'king') {
-          u.mode = 'move'; sim.goTo(u, kc.x + 0.5, kc.z + 3.2);
+          const kx = kc.x + 0.5, kz = kc.z + 3.2;
+          u.order = 'guard'; u.mode = 'move'; u.ox = kx; u.oz = kz;
+          sim.goTo(u, kx, kz);
           return;
         }
         const ang = (idx / Math.max(1, soldiers.length)) * Math.PI * 2;
         const rx = kc.x + Math.cos(ang) * 5.2;
         const rz = kc.z + 3.5 + Math.sin(ang) * 3.8;
         if (isTileWalkable(sim, Math.floor(rx), Math.floor(rz))) {
-          u.order = 'guard'; u.mode = 'move'; sim.goTo(u, rx, rz);
+          u.order = 'guard'; u.mode = 'move'; u.ox = rx; u.oz = rz;
+          sim.goTo(u, rx, rz);
         }
       });
       sim.emit({ type: 'horn', x: kc.x, z: kc.z });

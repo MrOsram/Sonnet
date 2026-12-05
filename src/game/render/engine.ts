@@ -124,8 +124,9 @@ class Batch {
     return s;
   }
   refresh(fr: THREE.Frustum, cam: THREE.Vector3, maxDist: number, lodDist: number) {
-    const counts = new Map<string, number>(), md2 = maxDist * maxDist, ld2 = lodDist * lodDist, sph = new THREE.Sphere();
-    const pass: { it: Item; key: string }[] = [];
+    const counts = this._counts; counts.clear();
+    const pass = this._pass; pass.length = 0;
+    const md2 = maxDist * maxDist, ld2 = lodDist * lodDist, sph = _sph;
     for (const it of this.items) {
       const dx = it.x - cam.x, dz = it.z - cam.z, d2 = dx * dx + dz * dz;
       if (d2 > md2) continue;
@@ -150,6 +151,8 @@ class Batch {
       s.mesh.visible = s.n > 0;
     }
   }
+  private _counts = new Map<string, number>();
+  private _pass: { it: Item; key: string }[] = [];
   dispose() {
     for (const s of this.slots.values()) s.mesh.dispose();
     this.slots.clear();
@@ -189,7 +192,7 @@ class Particles {
         varying vec4 vC;
         void main(){
           float d = length(gl_PointCoord - 0.5);
-          float a = smoothstep(0.5, 0.08, d);
+          float a = 1.0 - smoothstep(0.08, 0.5, d);
           if(a < 0.01) discard;
           gl_FragColor = vec4(vC.rgb, vC.a * a);
         }`,
@@ -222,6 +225,10 @@ class Particles {
     (g.attributes.aColor as THREE.BufferAttribute).needsUpdate = true;
     (g.attributes.aSize as THREE.BufferAttribute).needsUpdate = true;
   }
+  dispose() {
+    this.points.geometry.dispose();
+    (this.points.material as THREE.Material).dispose();
+  }
 }
 
 interface FloatText { x: number; y: number; z: number; text: string; color: string; t: number; max: number }
@@ -247,9 +254,44 @@ const FOOD_BIN_ORDER: { res: Res; prefix: string; step: number }[] = [
   { res: 'meat', prefix: 'bin_meat', step: 14 },
 ];
 
-const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _p = new THREE.Vector3();
-const _s = new THREE.Vector3(), _c = new THREE.Color(), _v = new THREE.Vector3();
-const _up = new THREE.Vector3(0, 1, 0), _tmp = new THREE.Color(), KING_GOLD_COL = new THREE.Color(0xfbbf24);
+const _m = new THREE.Matrix4(), _tMat = new THREE.Matrix4(), _q = new THREE.Quaternion(), _q2 = new THREE.Quaternion();
+const _p = new THREE.Vector3(), _s = new THREE.Vector3(), _v = new THREE.Vector3();
+const _up = new THREE.Vector3(0, 1, 0), _xAxis = new THREE.Vector3(1, 0, 0);
+const _sph = new THREE.Sphere(), _euler = new THREE.Euler();
+const _c = new THREE.Color(), _tmp = new THREE.Color();
+const _white = new THREE.Color(1, 1, 1), _ladderTint = new THREE.Color(0xffe08a);
+const KING_GOLD_COL = new THREE.Color(0xfbbf24);
+// Frozen sky/water palette constants — avoids per-frame THREE.Color allocations in lighting()
+const SKY_TOP_DAY = new THREE.Color(0x3778c4), SKY_TOP_DUSK = new THREE.Color(0x4a3d6d), SKY_TOP_NIGHT = new THREE.Color(0x091024);
+const SKY_MID_DAY = new THREE.Color(0xaacbe8), SKY_MID_DUSK = new THREE.Color(0xd88464), SKY_MID_NIGHT = new THREE.Color(0x0d162c);
+const SKY_HOR_DAY = new THREE.Color(0xead7b4), SKY_HOR_DUSK = new THREE.Color(0xf09d62), SKY_HOR_NIGHT = new THREE.Color(0x131d36);
+const WATER_NIGHT = new THREE.Color(0x0f263e);
+
+function roundedRectPath(c: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
+  if (typeof c.roundRect === 'function') {
+    c.beginPath();
+    c.roundRect(x, y, w, h, r);
+    return;
+  }
+  const rr = Math.min(r, w * 0.5, h * 0.5);
+  c.beginPath();
+  c.moveTo(x + rr, y);
+  c.arcTo(x + w, y, x + w, y + h, rr);
+  c.arcTo(x + w, y + h, x, y + h, rr);
+  c.arcTo(x, y + h, x, y, rr);
+  c.arcTo(x, y, x + w, y, rr);
+  c.closePath();
+}
+
+function disposeMesh(o?: THREE.Object3D | null) {
+  if (!o) return;
+  const anyO = o as THREE.Mesh & { isInstancedMesh?: boolean; dispose?: () => void };
+  if (anyO.isInstancedMesh && typeof anyO.dispose === 'function') anyO.dispose();
+  if (anyO.geometry) anyO.geometry.dispose();
+  const mat = anyO.material;
+  if (Array.isArray(mat)) for (const mm of mat) mm?.dispose();
+  else if (mat) mat.dispose();
+}
 
 export class Engine {
   renderer: THREE.WebGLRenderer;
@@ -318,6 +360,16 @@ export class Engine {
   minimapBase: HTMLCanvasElement | null = null; minimapV = -1;
   unsub: (() => void) | null = null;
   animMat!: THREE.MeshStandardMaterial; depthMat!: THREE.MeshDepthMaterial;
+  pmremRT: THREE.WebGLRenderTarget | null = null;
+  contactShadowTex: THREE.CanvasTexture | null = null;
+  contextLost = false;
+  onContextChange?: (lost: boolean) => void;
+  private onCtxLost: ((e: Event) => void) | null = null;
+  private onCtxRestored: (() => void) | null = null;
+  private hasAnimBld = false;
+  private _fireCands: { x: number; y: number; z: number; d: number; str: number }[] = [];
+  private _unitCounts = new Map<string, number>();
+  private _siegeCounts = new Map<string, number>();
   w = 1; h = 1; dpr = 1;
 
   floats: FloatText[] = [];
@@ -326,20 +378,36 @@ export class Engine {
 
   constructor(canvas: HTMLCanvasElement, overlay: HTMLCanvasElement, lib: AssetLib, q: Quality) {
     this.canvas = canvas; this.overlay = overlay;
-    this.octx = overlay.getContext('2d')!;
+    const octx = overlay.getContext('2d');
+    if (!octx) throw new Error('عدم پشتیبانی مرورگر از Canvas 2D');
+    this.octx = octx;
     this.lib = lib; this.q = q;
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: q.aa, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, q.pixel));
     this.renderer.shadowMap.enabled = q.shadows;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.06;
+    this.renderer.toneMappingExposure = 1.04;
+
+    this.onCtxLost = (e: Event) => {
+      e.preventDefault();
+      this.contextLost = true;
+      this.onContextChange?.(true);
+    };
+    this.onCtxRestored = () => {
+      this.contextLost = false;
+      this.buildEnvironment();
+      this.seenM = this.seenB = this.seenT = -1;
+      this.onContextChange?.(false);
+    };
+    canvas.addEventListener('webglcontextlost', this.onCtxLost, false);
+    canvas.addEventListener('webglcontextrestored', this.onCtxRestored, false);
 
     this.scene.add(this.sun, this.sun.target, this.hemi, this.bounce, this.bounce.target);
     this.sun.castShadow = q.shadows;
     this.sun.shadow.mapSize.set(q.shadow, q.shadow);
-    this.sun.shadow.bias = -0.0005;
-    this.sun.shadow.normalBias = 0.035;
+    this.sun.shadow.bias = -0.00035;
+    this.sun.shadow.normalBias = 0.028;
     this.sun.shadow.radius = 2;
 
     for (let i = 0; i < 4; i++) {
@@ -352,6 +420,7 @@ export class Engine {
     this.scene.fog = new THREE.Fog(0xe4d2b1, 72, 260);
     this.scene.background = new THREE.Color(0xe4d2b1);
 
+    this.buildEnvironment();
     this.buildSky();
     this.animMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.78, metalness: 0.08 });
     injectAnim(this.animMat);
@@ -362,6 +431,61 @@ export class Engine {
     this.buildFlag();
     this.buildProjectiles();
     this.buildBirds();
+  }
+
+  /** One-time procedural desert sky + sunlit sand + solar lobe PMREM IBL for realistic steel, gold & water reflections. */
+  private buildEnvironment() {
+    try {
+      this.pmremRT?.dispose();
+      this.pmremRT = null;
+      const pmrem = new THREE.PMREMGenerator(this.renderer);
+      const envScene = new THREE.Scene();
+      const envGeo = new THREE.SphereGeometry(20, 24, 16);
+      const envMat = new THREE.ShaderMaterial({
+        side: THREE.BackSide,
+        depthWrite: false,
+        vertexShader: `varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+        fragmentShader: `
+          varying vec3 vDir;
+          void main() {
+            vec3 d = normalize(vDir);
+            float h = d.y;
+            vec3 zenith = vec3(0.24, 0.50, 0.84);
+            vec3 midSky = vec3(0.72, 0.85, 0.96);
+            vec3 horizon = vec3(0.98, 0.89, 0.74);
+            vec3 sand = vec3(0.76, 0.58, 0.36);
+            vec3 deepGround = vec3(0.45, 0.34, 0.22);
+            vec3 col;
+            if (h >= 0.0) {
+              col = mix(horizon, midSky, smoothstep(0.0, 0.28, h));
+              col = mix(col, zenith, smoothstep(0.22, 0.85, h));
+            } else {
+              float nh = -h;
+              col = mix(horizon * 0.88, sand, smoothstep(0.0, 0.22, nh));
+              col = mix(col, deepGround, smoothstep(0.22, 0.85, nh));
+            }
+            // Warm sun specular disc + soft desert atmospheric corona for gleaming steel & royal gold
+            vec3 sunDir = normalize(vec3(0.55, 0.68, -0.45));
+            float sd = max(dot(d, sunDir), 0.0001);
+            col += vec3(1.0, 0.92, 0.72) * (pow(sd, 12.0) * 0.55 + pow(sd, 96.0) * 3.8);
+            // Subtle cool sky fill opposite the sun for sculptural metallic bevel contrast
+            vec3 opp = normalize(vec3(-0.6, 0.42, 0.55));
+            col += vec3(0.32, 0.54, 0.82) * pow(max(dot(d, opp), 0.0001), 4.0) * 0.22;
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `,
+      });
+      envScene.add(new THREE.Mesh(envGeo, envMat));
+      this.pmremRT = pmrem.fromScene(envScene, 0.035);
+      this.scene.environment = this.pmremRT.texture;
+      this.scene.environmentIntensity = 0.58;
+      envGeo.dispose();
+      envMat.dispose();
+      pmrem.dispose();
+    } catch {
+      // Gracefully keep analytical lighting if PMREM is unavailable on minimal WebGL drivers
+      this.scene.environment = null;
+    }
   }
 
   applyQuality(q: Quality) {
@@ -468,8 +592,9 @@ export class Engine {
 
     // Soft ground ambient-occlusion contact shadows beneath every alive human & horse
     const shGeo = new THREE.PlaneGeometry(0.68, 0.68).rotateX(-Math.PI / 2);
+    this.contactShadowTex = makeContactShadowTex();
     const shMat = new THREE.MeshBasicMaterial({
-      map: makeContactShadowTex(),
+      map: this.contactShadowTex,
       transparent: true,
       depthWrite: false,
       polygonOffset: true,
@@ -513,6 +638,29 @@ export class Engine {
     this.scene.add(this.birdMesh);
   }
 
+  private disposeWorldMeshes() {
+    for (const o of [this.terrain, this.water, this.floor, this.ring]) {
+      if (o) { this.scene.remove(o); disposeMesh(o); }
+    }
+    if (this.bBatch) { this.scene.remove(this.bBatch.group); this.bBatch.dispose(); }
+    if (this.eBatch) { this.scene.remove(this.eBatch.group); this.eBatch.dispose(); }
+    // Cloned unit/horse geometries + InstancedMesh GPU matrix/color buffers (shared animMat kept alive)
+    for (const m of [...this.unitMeshes.values(), this.horseMesh, this.warhorseMesh]) {
+      if (!m) continue;
+      this.scene.remove(m);
+      m.geometry.dispose();
+      m.dispose();
+    }
+    // Siege meshes share lib geometries & materials — dispose only InstancedMesh buffers
+    for (const m of this.siegeMeshes.values()) {
+      this.scene.remove(m);
+      m.dispose();
+    }
+    this.unitMeshes.clear();
+    this.unitCap.clear();
+    this.siegeMeshes.clear();
+  }
+
   // ───────────────────────── world binding ─────────────────────────
   setSim(sim: Sim, preview = false) {
     this.unsub?.();
@@ -524,12 +672,8 @@ export class Engine {
     this.mapPings.length = 0;
     const N = sim.N;
 
-    for (const o of [
-      this.terrain, this.water, this.floor, this.bBatch?.group, this.eBatch?.group,
-      this.ring, ...this.unitMeshes.values(), this.horseMesh, this.warhorseMesh, ...this.siegeMeshes.values(),
-    ]) if (o) this.scene.remove(o);
-    this.bBatch?.dispose(); this.eBatch?.dispose();
-    this.unitMeshes.clear(); this.siegeMeshes.clear();
+    this.disposeWorldMeshes();
+    this.terrain = undefined as unknown as THREE.Mesh;
 
     this.buildTerrain();
     this.buildWater(N);
@@ -614,14 +758,15 @@ export class Engine {
     wc.repeat.set(N / 5, N / 5);
     wn.repeat.set(N / 4, N / 4);
     this.waterMat = new THREE.MeshStandardMaterial({
-      color: 0x2987ad,
+      color: 0x2689b2,
       map: wc,
       normalMap: wn,
-      normalScale: new THREE.Vector2(0.7, 0.7),
+      normalScale: new THREE.Vector2(0.68, 0.68),
       transparent: true,
-      opacity: 0.86,
-      roughness: 0.14,
-      metalness: 0.22,
+      opacity: 0.87,
+      roughness: 0.11,
+      metalness: 0.26,
+      envMapIntensity: 1.35,
     });
     this.water = new THREE.Mesh(
       new THREE.PlaneGeometry(N, N).rotateX(-Math.PI / 2).translate(N / 2, -0.14, N / 2),
@@ -1014,7 +1159,7 @@ export class Engine {
       _p.set(it.x + ow / 2, y + 0.02, it.z + od / 2);
       _q.setFromAxisAngle(_up, (it.turn * Math.PI) / 2);
       _m.compose(_p, _q, _s.set(1, 1, 1));
-      _m.multiply(new THREE.Matrix4().makeTranslation(-w / 2, 0, d / 2));
+      _m.multiply(_tMat.makeTranslation(-w / 2, 0, d / 2));
       m.matrixAutoUpdate = false; m.matrix.copy(_m); m.matrixWorldNeedsUpdate = true;
     });
   }
@@ -1030,8 +1175,9 @@ export class Engine {
     const out: Item[] = [], sim = this.sim;
     const stockDecks = new Map<number, Building[]>();
     const granBins = new Map<number, Building[]>();
-    const millStep = Math.floor(this.time * 4.5);
-    const fireStep = Math.floor(this.time * 8);
+    const millStep = Math.floor(this.time * 5.0);
+    const fireStep = Math.floor(this.time * 8.0);
+    let animBld = false;
 
     for (const b of sim.B.values()) {
       const def = BUILDINGS[b.type];
@@ -1039,6 +1185,7 @@ export class Engine {
       // Animated spinning windmill sails!
       if (b.type === 'mill' && b.prog >= 1 && (b.present > 0 || b.workers.length > 0 || this.previewMode)) {
         model = MILL_FRAMES[(millStep + b.id) % MILL_FRAMES.length];
+        animBld = true;
       }
       const e = this.lib.get(model, def.fp);
       const [w, d] = def.fp, r = sim.rect(b), cx = (r.x0 + r.x1) / 2, cz = (r.z0 + r.z1) / 2;
@@ -1046,18 +1193,19 @@ export class Engine {
       _q.setFromAxisAngle(_up, (b.turn * Math.PI) / 2);
       const sy = b.prog < 1 ? 0.12 + 0.88 * b.prog : 1;
       _m.compose(_p, _q, _s.set(1, sy, 1));
-      _m.multiply(new THREE.Matrix4().makeTranslation(-w / 2, 0, d / 2));
+      _m.multiply(_tMat.makeTranslation(-w / 2, 0, d / 2));
       const hpk = 0.58 + 0.42 * Math.min(1, b.hp / b.maxHp);
       const tc = _tmp.set(TEAM_COLORS[b.team]);
       // Subtle team accent on enemy buildings while keeping rich natural Fiefdom materials untouched!
       const c = new THREE.Color(1, 1, 1).lerp(tc, b.team === 0 ? 0.03 : 0.12).multiplyScalar(hpk * (b.prog < 1 ? 1.08 : 1));
-      if (b.ladderUntil > sim.time) c.lerp(new THREE.Color(0xffe08a), 0.25);
+      if (b.ladderUntil > sim.time) { c.lerp(_ladderTint, 0.25); animBld = true; }
       out.push({ model, m: _m.clone(), c, r: e.radius + 3, x: cx, y: b.y + 1, z: cz });
 
       // Active pitch ditch fire mesh!
       if (b.type === 'pitchditch' && b.pitchFire > 0) {
+        animBld = true;
         const fm = PITCH_FRAMES[(fireStep + b.id) % PITCH_FRAMES.length];
-        out.push({ model: fm, m: _m.clone(), c: new THREE.Color(1, 1, 1), r: 2.5, x: cx, y: b.y + 0.5, z: cz });
+        out.push({ model: fm, m: _m.clone(), c: _white, r: 2.5, x: cx, y: b.y + 0.5, z: cz });
       }
 
       // Waving faction banner
@@ -1078,7 +1226,6 @@ export class Engine {
       }
     }
 
-    const white = new THREE.Color(1, 1, 1);
     // Render real 3D goods piles directly on stockpile decks!
     for (const [team, decks] of stockDecks) {
       const res = sim.teams[team]?.res; if (!res) continue;
@@ -1090,8 +1237,8 @@ export class Engine {
         const b = decks[idx++];
         _p.set(b.x + 0.5, b.y + 0.06, b.z + 0.5);
         _m.compose(_p, _q.identity(), _s.set(0.95, 0.95, 0.95));
-        _m.multiply(new THREE.Matrix4().makeTranslation(-0.5, 0, 0.5));
-        out.push({ model: `${spec.prefix}_${lvl}`, m: _m.clone(), c: white, r: 2, x: b.x + 0.5, y: b.y + 0.5, z: b.z + 0.5 });
+        _m.multiply(_tMat.makeTranslation(-0.5, 0, 0.5));
+        out.push({ model: `${spec.prefix}_${lvl}`, m: _m.clone(), c: _white, r: 2, x: b.x + 0.5, y: b.y + 0.5, z: b.z + 0.5 });
       }
     }
     // Render real 3D food bins directly on granary decks!
@@ -1105,11 +1252,12 @@ export class Engine {
         const b = bins[idx++];
         _p.set(b.x + 0.5, b.y + 0.05, b.z + 0.5);
         _m.compose(_p, _q.identity(), _s.set(0.96, 0.96, 0.96));
-        _m.multiply(new THREE.Matrix4().makeTranslation(-0.5, 0, 0.5));
-        out.push({ model: `${spec.prefix}_${lvl}`, m: _m.clone(), c: white, r: 2, x: b.x + 0.5, y: b.y + 0.5, z: b.z + 0.5 });
+        _m.multiply(_tMat.makeTranslation(-0.5, 0, 0.5));
+        out.push({ model: `${spec.prefix}_${lvl}`, m: _m.clone(), c: _white, r: 2, x: b.x + 0.5, y: b.y + 0.5, z: b.z + 0.5 });
       }
     }
 
+    this.hasAnimBld = animBld;
     this.bBatch.items = out;
   }
 
@@ -1123,7 +1271,7 @@ export class Engine {
       const tint = 0.92 + rnd() * 0.14;
       _p.set(t.x, y, t.z); _q.setFromAxisAngle(_up, rnd() * 6.283);
       _m.compose(_p, _q, _s.set(s, s, s));
-      _m.multiply(new THREE.Matrix4().makeTranslation(-0.55, 0, 0.55));
+      _m.multiply(_tMat.makeTranslation(-0.55, 0, 0.55));
       out.push({ model: name, m: _m.clone(), c: new THREE.Color(tint, tint * 1.01, tint * 0.96), r: e.radius * s + 2.2, x: t.x, y: y + 1.1, z: t.z });
     }
     for (const d of m.decor()) {
@@ -1131,7 +1279,7 @@ export class Engine {
       const tint = 0.9 + rnd() * 0.16;
       _p.set(d.x, y, d.z); _q.setFromAxisAngle(_up, d.rot);
       _m.compose(_p, _q, _s.set(d.s, d.s, d.s));
-      _m.multiply(new THREE.Matrix4().makeTranslation(-0.5, 0, 0.5));
+      _m.multiply(_tMat.makeTranslation(-0.5, 0, 0.5));
       out.push({ model: name, m: _m.clone(), c: new THREE.Color(tint, tint, tint * 0.96), r: e.radius * d.s + 1.6, x: d.x, y: y + 0.5, z: d.z });
     }
     this.eBatch.items = out;
@@ -1139,7 +1287,7 @@ export class Engine {
 
   // ───────────────────────── main frame ─────────────────────────
   frame(dt: number) {
-    const sim = this.sim; if (!sim) return;
+    const sim = this.sim; if (!sim || this.contextLost) return;
     this.time += dt;
     this.uFlagTime.value = this.time;
     this.uWaterTime.value = this.time;
@@ -1172,8 +1320,12 @@ export class Engine {
 
     if (sim.mV !== this.seenM) { this.seenM = sim.mV; this.updateTerrain(); this.seenT = -1; }
     this.itemT -= dt;
-    // Fast refresh (~0.18s) so spinning windmill sails & pitch fires animate crisply!
-    if (sim.bV !== this.seenB || this.itemT <= 0) { this.itemT = 0.18; this.seenB = sim.bV; this.buildingItems(); }
+    // Fast refresh (~0.16s) when windmills/fires animate; slower (~0.85s) otherwise for stockpile/granary piles
+    if (sim.bV !== this.seenB || this.itemT <= 0) {
+      this.seenB = sim.bV;
+      this.buildingItems();
+      this.itemT = this.hasAnimBld ? 0.16 : 0.85;
+    }
     if (sim.tV !== this.seenT) { this.seenT = sim.tV; this.envItems(); }
 
     this.bBatch.refresh(this.fr, this.camera.position, this.q.maxDist + this.dist * 0.55, 52);
@@ -1186,9 +1338,13 @@ export class Engine {
     this.updateFireLights();
     this.updateSelection();
 
-    // Dual-offset oasis water animation
+    // Dual-offset oasis water animation + gentle wave-height breathing
     this.lib.waterCol.offset.set((this.time * 0.011) % 1, (this.time * 0.007) % 1);
     this.lib.waterNrm.offset.set((-this.time * 0.016) % 1, (this.time * 0.012) % 1);
+    if (this.waterMat) {
+      const ws = 0.64 + Math.sin(this.time * 1.35) * 0.08;
+      this.waterMat.normalScale.set(ws, ws);
+    }
 
     this.renderer.render(this.scene, this.camera);
     this.drawOverlay(dt);
@@ -1229,24 +1385,25 @@ export class Engine {
     this.sun.color.setRGB(1.0, 0.94 - warm * 0.27, 0.81 - warm * 0.44).lerp(_c.setRGB(0.45, 0.56, 0.88), 1 - day);
     this.sun.intensity = 0.65 + day * 3.15;
 
-    // Warm desert sand bounce fill light (makes shadowed sandstone walls glow rich ochre instead of cold grey!)
+    // Balanced warm desert sand bounce fill + crisp cool sky counterweight (rebalanced for PMREM IBL)
     this.bounce.position.set(this.tx - dir.x * 50, gy + 16, this.tz - dir.z * 50);
     this.bounce.target.position.set(this.tx, gy, this.tz);
     this.bounce.color.setRGB(0.92, 0.72, 0.46).lerp(_c.setRGB(0.18, 0.24, 0.42), 1 - day);
-    this.bounce.intensity = 0.2 + day * 0.95 + duskK * 0.35;
+    this.bounce.intensity = 0.16 + day * 0.78 + duskK * 0.30;
 
-    this.hemi.color.setRGB(0.76, 0.88, 1.0).lerp(_c.setRGB(0.24, 0.32, 0.56), 1 - day);
-    this.hemi.groundColor.setRGB(0.88, 0.69, 0.45).lerp(_c.setRGB(0.1, 0.12, 0.2), 1 - day);
-    this.hemi.intensity = 0.42 + day * 0.95;
+    this.hemi.color.setRGB(0.74, 0.87, 1.0).lerp(_c.setRGB(0.24, 0.32, 0.56), 1 - day);
+    this.hemi.groundColor.setRGB(0.86, 0.67, 0.44).lerp(_c.setRGB(0.1, 0.12, 0.2), 1 - day);
+    this.hemi.intensity = 0.36 + day * 0.78;
 
-    // Update sky dome + fog smoothly
-    const topDay = _c.set(0x3a79c4), topDusk = _tmp.set(0x4c406f), topNight = new THREE.Color(0x091024);
-    const horDay = new THREE.Color(0xead7b4), horDusk = new THREE.Color(0xf09d62), horNight = new THREE.Color(0x131d36);
-    const midDay = new THREE.Color(0xaccce8), midDusk = new THREE.Color(0xd88464), midNight = new THREE.Color(0x0d162c);
+    // Modulate PMREM sky/sun environment reflections with time of day
+    if (this.scene.environment) {
+      this.scene.environmentIntensity = 0.18 + day * 0.44 + duskK * 0.14;
+    }
 
-    this.skyUniforms.uTop.value.copy(topNight).lerp(topDusk, duskK).lerp(topDay, day);
-    this.skyUniforms.uMid.value.copy(midNight).lerp(midDusk, duskK).lerp(midDay, day);
-    this.skyUniforms.uHorizon.value.copy(horNight).lerp(horDusk, duskK).lerp(horDay, day);
+    // Update sky dome + fog smoothly (zero per-frame THREE.Color allocations!)
+    this.skyUniforms.uTop.value.copy(SKY_TOP_NIGHT).lerp(SKY_TOP_DUSK, duskK).lerp(SKY_TOP_DAY, day);
+    this.skyUniforms.uMid.value.copy(SKY_MID_NIGHT).lerp(SKY_MID_DUSK, duskK).lerp(SKY_MID_DAY, day);
+    this.skyUniforms.uHorizon.value.copy(SKY_HOR_NIGHT).lerp(SKY_HOR_DUSK, duskK).lerp(SKY_HOR_DAY, day);
     this.skyUniforms.uSunDir.value.copy(dir);
     this.skyUniforms.uSunCol.value.copy(this.sun.color);
     this.skyUniforms.uNight.value = Math.max(0, 1 - day * 1.2 - duskK * 0.8);
@@ -1260,29 +1417,49 @@ export class Engine {
 
     // Tint water deeper at night / warm turquoise in day
     if (this.waterMat) {
-      this.waterMat.color.set(0x2887ae).lerp(new THREE.Color(0x102840), 1 - day);
+      this.waterMat.color.setHex(0x2689b2).lerp(WATER_NIGHT, 1 - day);
     }
   }
 
   updateFireLights() {
     const maxL = this.q.lights;
-    if (maxL <= 0) return;
-    const cands: { x: number; y: number; z: number; d: number; str: number }[] = [];
+    if (maxL <= 0) {
+      for (const pl of this.fireLights) pl.visible = false;
+      return;
+    }
+    const cands = this._fireCands;
+    let count = 0;
     for (const b of this.sim.B.values()) {
       if (b.prog < 1) continue;
       if (b.type === 'campfire' || b.pitchFire > 0 || b.burn > 0) {
         const c = this.sim.center(b);
         const d = (c.x - this.tx) ** 2 + (c.z - this.tz) ** 2;
         if (d < 1600) {
-          cands.push({ x: c.x, y: b.y + (b.type === 'campfire' ? 0.9 : 1.5), z: c.z, d, str: b.pitchFire > 0 ? 11 : b.burn > 0 ? 9 : 6 });
+          const y = b.y + (b.type === 'campfire' ? 0.9 : 1.5);
+          const str = b.pitchFire > 0 ? 11 : b.burn > 0 ? 9 : 6;
+          // Insertion-keep only top maxL closest lights (zero array allocations or full sort!)
+          let pos = count;
+          while (pos > 0 && cands[pos - 1].d > d) {
+            if (pos < maxL) {
+              if (!cands[pos]) cands[pos] = { x: 0, y: 0, z: 0, d: 0, str: 0 };
+              cands[pos].x = cands[pos - 1].x; cands[pos].y = cands[pos - 1].y;
+              cands[pos].z = cands[pos - 1].z; cands[pos].d = cands[pos - 1].d;
+              cands[pos].str = cands[pos - 1].str;
+            }
+            pos--;
+          }
+          if (pos < maxL) {
+            if (!cands[pos]) cands[pos] = { x: 0, y: 0, z: 0, d: 0, str: 0 };
+            cands[pos].x = c.x; cands[pos].y = y; cands[pos].z = c.z; cands[pos].d = d; cands[pos].str = str;
+            if (count < maxL) count++;
+          }
         }
       }
     }
-    cands.sort((a, b) => a.d - b.d);
     const nightBoost = 0.45 + this.skyUniforms.uNight.value * 1.8;
     for (let i = 0; i < this.fireLights.length; i++) {
       const pl = this.fireLights[i];
-      if (i >= maxL || i >= cands.length) { pl.visible = false; continue; }
+      if (i >= maxL || i >= count) { pl.visible = false; continue; }
       const ct = cands[i];
       pl.visible = true;
       pl.position.set(ct.x, ct.y, ct.z);
@@ -1292,12 +1469,13 @@ export class Engine {
 
   updateUnits() {
     const sim = this.sim;
-    const counts = new Map<string, number>();
-    const siegeCounts = new Map<string, number>();
+    const counts = this._unitCounts; counts.clear();
+    const siegeCounts = this._siegeCounts; siegeCounts.clear();
     let horses = 0, warhorses = 0, dots = 0, shadows = 0;
     for (const m of this.unitMeshes.values()) m.count = 0;
-    const maxD2 = (this.q.maxDist + this.dist) ** 2, sph = new THREE.Sphere();
+    const maxD2 = (this.q.maxDist + this.dist) ** 2, sph = _sph;
     const cam = this.camera.position;
+    const kingPulse = 1 + Math.sin(this.time * 2.8) * 0.09;
 
     for (const u of sim.U.values()) {
       const dx = u.x - cam.x, dz = u.z - cam.z;
@@ -1332,9 +1510,9 @@ export class Engine {
         this.unitShadows.setMatrixAt(shadows++, _m);
       }
 
-      // Subtle faction ground disc beneath alive military units (regal gold halo for the King)
+      // Subtle faction ground disc beneath alive military units (breathing regal gold halo for the King)
       if (u.mode !== 'dead' && def.role !== 'civil' && dots < 700) {
-        const ds = isKing ? 2.3 : def.role === 'siege' ? 3.2 : def.horse ? 1.8 : 1.15;
+        const ds = isKing ? 2.32 * kingPulse : def.role === 'siege' ? 3.2 : def.horse ? 1.8 : 1.15;
         _m.compose(_p.set(u.x, y + onWall + 0.036, u.z), _q.identity(), _s.set(ds, 1, ds));
         this.teamDots.setMatrixAt(dots, _m);
         this.teamDots.setColorAt(dots, isKing ? KING_GOLD_COL : tCol);
@@ -1352,8 +1530,8 @@ export class Engine {
         _p.set(px, y, pz);
         _q.setFromAxisAngle(_up, u.face + Math.PI);
         if (recoil > 0 && name === 'catapult') {
-          const pitch = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), recoil * 0.14);
-          _q.multiply(pitch);
+          _q2.setFromAxisAngle(_xAxis, recoil * 0.14);
+          _q.multiply(_q2);
         }
         _m.compose(_p, _q, _s.set(sc, sc * (u.mode === 'dead' ? Math.max(0.2, 1 - fall * 0.8) : 1), sc));
         mesh.setMatrixAt(n, _m);
@@ -1446,7 +1624,8 @@ export class Engine {
         _m.compose(_p.set(p.x, p.y, p.z), _q, _s.set(1, 1, 1));
         this.bolts.setMatrixAt(bo++, _m);
       } else if (p.kind === 'stone' && s < 40) {
-        _q.setFromEuler(new THREE.Euler(this.time * 6, this.time * 4, 0));
+        _euler.set(this.time * 6, this.time * 4, 0);
+        _q.setFromEuler(_euler);
         _m.compose(_p.set(p.x, p.y, p.z), _q, _s.set(1.15, 1.15, 1.15));
         this.stones.setMatrixAt(s++, _m);
         if (emitTrail) this.particles.emit(p.x, p.y, p.z, 0, 0.15, 0, 0.32, 16, 1.2, 0.72, 0.66, 0.55, 0.4);
@@ -1668,8 +1847,7 @@ export class Engine {
         c.fillStyle = this.ghostTip.ok ? 'rgba(18, 28, 18, 0.88)' : 'rgba(65, 16, 16, 0.92)';
         c.strokeStyle = this.ghostTip.ok ? '#4ade80' : '#f87171';
         c.lineWidth = 1;
-        c.beginPath();
-        c.roundRect(bx, by, tw, 21, 6);
+        roundedRectPath(c, bx, by, tw, 21, 6);
         c.fill(); c.stroke();
         c.fillStyle = this.ghostTip.ok ? '#dcfce7' : '#fee2e2';
         c.textAlign = 'center';
@@ -1727,8 +1905,7 @@ export class Engine {
         c.fillStyle = b.isKing ? 'rgba(28, 18, 9, 0.88)' : 'rgba(15, 13, 10, 0.72)';
         c.strokeStyle = b.isKing ? 'rgba(245, 196, 81, 0.82)' : 'rgba(255, 240, 210, 0.28)';
         c.lineWidth = b.isKing ? 1.25 : 0.9;
-        c.beginPath();
-        c.roundRect(bx, by, tw, th, th / 2);
+        roundedRectPath(c, bx, by, tw, th, th / 2);
         c.fill();
         c.stroke();
         // Tiny speech pointer triangle
@@ -1824,6 +2001,33 @@ export class Engine {
   }
   dispose() {
     this.unsub?.();
+    if (this.onCtxLost) this.canvas.removeEventListener('webglcontextlost', this.onCtxLost, false);
+    if (this.onCtxRestored) this.canvas.removeEventListener('webglcontextrestored', this.onCtxRestored, false);
+    this.disposeWorldMeshes();
+    for (const o of [
+      this.skyMesh, this.arrows, this.fireArrows, this.bolts, this.stones,
+      this.firePots, this.unitShadows, this.teamDots, this.rings, this.selBox, this.birdMesh,
+    ]) {
+      if (o) { this.scene.remove(o); disposeMesh(o); }
+    }
+    this.particles.dispose();
+    if (this.flagEntry) {
+      this.flagEntry.geo.dispose();
+      for (const m of this.flagEntry.mats) m.dispose();
+    }
+    for (const set of this.ghostMats.values()) {
+      for (const m of set.good) m.dispose();
+      for (const m of set.bad) m.dispose();
+    }
+    this.ghostMats.clear();
+    this.contactShadowTex?.dispose();
+    this.contactShadowTex = null;
+    this.pmremRT?.dispose();
+    this.pmremRT = null;
+    this.scene.environment = null;
+    this.animMat?.dispose();
+    this.depthMat?.dispose();
+    this.sun.shadow.map?.dispose();
     this.renderer.dispose();
   }
 }

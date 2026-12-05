@@ -1030,6 +1030,11 @@ export class KingBrain {
     isPulse = false,
   ): Promise<{ content: string; model: string } | null> {
     if (!this.config.aiEnabled || !this.config.apiKey.trim()) return null;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.lastError = 'حالت آفلاین';
+      this.apiMode = 'fallback';
+      return null;
+    }
     if (isPulse && Date.now() < this.retryAfterMs) return null;
 
     const candidates = [
@@ -1037,9 +1042,11 @@ export class KingBrain {
       ...FALLBACK_MODELS.filter((m) => m !== this.config.model),
     ];
 
-    for (const model of candidates) {
+    for (let ci = 0; ci < candidates.length; ci++) {
+      const model = candidates[ci];
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), isPulse ? 14000 : 20000);
+      const timeoutMs = isPulse ? 11000 : ci === 0 ? 14000 : 9500;
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       try {
         const res = await fetch(this.config.endpoint || DEFAULT_COARENA_URL, {
           method: 'POST',
@@ -1057,9 +1064,9 @@ export class KingBrain {
         });
         clearTimeout(timer);
         if (!res.ok) {
-          this.lastError = `HTTP ${res.status} (${model})`;
+          this.lastError = `HTTP ${res.status}`;
           if (res.status === 401 || res.status === 403) break;
-          continue; // try next fallback model on 429/404/5xx
+          continue; // try next fallback candidate on 429/404/5xx
         }
         const data = await res.json();
         const content = data?.choices?.[0]?.message?.content;
@@ -1345,13 +1352,27 @@ export class KingBrain {
 
   fromJSON(data?: Partial<BrainSerialized>) {
     if (!data) return;
-    if (Array.isArray(data.messages) && data.messages.length) this.messages = data.messages.slice(-40);
-    if (typeof data.respect === 'number') this.respect = Math.max(0, Math.min(100, data.respect));
+    if (Array.isArray(data.messages) && data.messages.length) {
+      const stripEmoji = (s: unknown) =>
+        typeof s === 'string'
+          ? s.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]/gu, '').replace(/\s{2,}/g, ' ').trim()
+          : '';
+      const valid = data.messages
+        .slice(-40)
+        .filter((m): m is ChatMessage => !!m && typeof m === 'object' && (m.role === 'king' || m.role === 'player' || m.role === 'system') && typeof m.text === 'string' && m.text.trim().length > 0)
+        .map((m) => ({
+          ...m,
+          text: stripEmoji(m.text) || m.text.trim(),
+          reasoning: m.reasoning ? stripEmoji(m.reasoning) : undefined,
+        }));
+      if (valid.length) this.messages = valid;
+    }
+    if (typeof data.respect === 'number' && Number.isFinite(data.respect)) this.respect = Math.max(0, Math.min(100, data.respect));
     if (data.mood && VALID_MOODS.includes(data.mood)) this.mood = data.mood;
     this.pendingVeto = data.pendingVeto ?? null;
-    this.approvedCount = data.approvedCount ?? 0;
-    this.vetoedCount = data.vetoedCount ?? 0;
-    this.overturnedCount = data.overturnedCount ?? 0;
-    this.unread = data.unread ?? 0;
+    this.approvedCount = Number.isFinite(data.approvedCount) ? Math.max(0, data.approvedCount!) : 0;
+    this.vetoedCount = Number.isFinite(data.vetoedCount) ? Math.max(0, data.vetoedCount!) : 0;
+    this.overturnedCount = Number.isFinite(data.overturnedCount) ? Math.max(0, data.overturnedCount!) : 0;
+    this.unread = Number.isFinite(data.unread) ? Math.max(0, data.unread!) : 0;
   }
 }
