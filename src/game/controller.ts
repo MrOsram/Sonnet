@@ -2,7 +2,7 @@ import { aiHook, autoKingdomHook, executeKingdomAction, getKingdomSnapshot } fro
 import type { ExecutedAction, KingdomSnapshot } from './ai';
 import { Sfx } from './audio';
 import { KingBrain } from './brain';
-import type { ApiMode, ChatMessage, CitizenLine, KingMood, PendingVeto } from './brain';
+import type { ApiMode, ChatMessage, CitizenLine, KingMood, PendingVeto, SuggestedPrompt } from './brain';
 import { AssetLib } from './render/assets';
 import { Engine, QUALITY } from './render/engine';
 import {
@@ -52,7 +52,7 @@ export interface UIState {
   lastApiError: string;
   kingTyping: boolean;
   sessionDecrees: number;
-  suggestedPrompts: { label: string; text: string; tag: 'player' | 'king' | 'logic' }[];
+  suggestedPrompts: SuggestedPrompt[];
   subtitle: SubtitleItem | null;
   toast: { text: string; kind: 'ok' | 'err' | 'info' } | null;
 }
@@ -323,7 +323,7 @@ export class Controller {
       }
       if (decrees > 0) {
         this.notify(
-          decrees === 1 ? '👑 فرمان صادر شد — ادامه قلمرو' : `👑 ${decrees} فرمان در قلمرو اجرا شد`,
+          decrees === 1 ? 'فرمان صادر شد — ادامه قلمرو' : `${decrees} فرمان در قلمرو اجرا شد`,
           'ok',
         );
       }
@@ -427,7 +427,7 @@ export class Controller {
       }
 
       // Subtle royal sound feedback matching verdict
-      if (result.verdict === 'APPROVED') this.audio.play('good', 0.45);
+      if (result.verdict === 'APPROVED' || result.vetoAccepted) this.audio.play('good', 0.45);
       else if (result.verdict === 'COMPROMISE') this.audio.play('order', 0.5);
       else if (result.verdict === 'VETOED') this.audio.play('warn', 0.35);
 
@@ -455,7 +455,7 @@ export class Controller {
     const z = king ? king.z : k ? k.z + 3 : this.sim.N * 0.5;
     this.engine.addBubble(king?.id ?? -1, x, z, 'سلطان فرهاد شاه', text, true, dur);
     if (showSubtitle) {
-      this.subtitle = { id: this.subSeq++, speaker: '👑 سلطان فرهاد شاه', text, isKing: true };
+      this.subtitle = { id: this.subSeq++, speaker: 'سلطان فرهاد شاه', text, isKing: true };
       this.subtitleT = 6.2;
     }
   }
@@ -491,7 +491,7 @@ export class Controller {
       this.brain.recordProactive(res.proactiveMessage, this.sim.time, res.modelUsed, res.viaFallback, this.chatOpen);
       saveBrainState(this.sim.map.seed, this.brain.toJSON());
       if (!this.chatOpen) {
-        this.subtitle = { id: this.subSeq++, speaker: '👑 پیام جدید پادشاه', text: res.proactiveMessage, isKing: true };
+        this.subtitle = { id: this.subSeq++, speaker: 'پیام جدید پادشاه', text: res.proactiveMessage, isKing: true };
         this.subtitleT = 7.5;
       }
     }

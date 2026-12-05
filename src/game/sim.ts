@@ -205,7 +205,7 @@ export class Sim {
     const keep = this.B.get(t.keep);
     const kx = keep ? keep.x + 1.5 : this.N * 0.5;
     const kz = keep ? keep.z + 4.0 : this.N * 0.5;
-    this.emit({ type: 'float', x: kx, z: kz, text: '🎉 جشن سلطنتی! (+۱۰ رضایت)', color: '#fde047' });
+    this.emit({ type: 'float', x: kx, z: kz, text: 'جشن سلطنتی! (+۱۰ رضایت)', color: '#fde047' });
     this.emit({ type: 'build', x: kx, z: kz, team, kind: 'festival' });
     this.say('جشن بزرگ سلطنتی در میدان مرکزی برگزار شد! شادی در سراسر شهر پیچید.', 'good', team);
     return true;
@@ -1067,7 +1067,7 @@ export class Sim {
           }
           u.ladderCd = dur;
           this.emit({ type: 'build', x: tb.x, z: tb.z });
-          this.emit({ type: 'float', x: tb.x + 0.5, z: tb.z + 0.5, text: '🪜 نردبان نصب شد!', color: '#fde047' });
+          this.emit({ type: 'float', x: tb.x + 0.5, z: tb.z + 0.5, text: 'نردبان نصب شد!', color: '#fde047' });
           if (this.teams[tb.team].human) {
             this.say('دشمن نردبان به دیوار زد!', 'bad');
             this.emit({ type: 'alert', x: tb.x, z: tb.z });
@@ -1139,7 +1139,7 @@ export class Sim {
           const b = p.tgtB ? this.B.get(p.tgtB) : null;
           if (b) {
             this.damageBuilding(b, p.dmg * p.mul, p.team);
-            this.emit({ type: 'float', x: p.tx, z: p.tz, text: `💥-${Math.round(p.dmg * p.mul)}`, color: '#fb923c' });
+            this.emit({ type: 'float', x: p.tx, z: p.tz, text: `-${Math.round(p.dmg * p.mul)}`, color: '#fb923c' });
           }
           for (const bb of this.B.values()) {
             if (bb !== b && this.hostile(p.team, bb.team) && this.rectDist(bb, p.tx, p.tz) < p.splash * 0.65) {

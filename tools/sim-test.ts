@@ -2,7 +2,7 @@
 //   npx esbuild tools/sim-test.ts --bundle --platform=node --outfile=/tmp/simtest.cjs && node /tmp/simtest.cjs
 import { Sim } from '../src/game/sim';
 import { aiHook, autoKingdomHook, diplomacy, diplomacyTick, executeKingdomAction, getKingdomSnapshot } from '../src/game/ai';
-import { KingBrain } from '../src/game/brain';
+import { isAcceptingVeto, KingBrain } from '../src/game/brain';
 import { BUILDINGS, RES, UNITS } from '../src/game/data';
 import { migrate, pack, unpack } from '../src/game/save';
 
@@ -229,4 +229,125 @@ console.log(`✓ siege & keep destruction OK (${Object.keys(BUILDINGS).length} b
   const finalSnap = getKingdomSnapshot(solo);
   assert(finalSnap.wallsBuilt >= 20, `expected symmetrical fortress walls built (>=20), got ${finalSnap.wallsBuilt}`);
   console.log(`✓ v5 solo autonomous kingdom + Royal Chat VETO/persuasion OK: ${finalSnap.buildingsTotal} bld + ${finalSnap.wallsBuilt} walls, era="${finalSnap.eraName}", pop=${finalSnap.pop}/${finalSnap.cap}, army=${finalSnap.army}, respect=${brain.respect}`);
+
+  // 8) Veto-acceptance & hybrid live->offline regression suite
+  const acceptPhrases = [
+    'درست می‌فرمایید، حق با شماست. از این پیشنهاد صرف‌نظر می‌کنم.',
+    'درست می‌فرمایید، حق با شماست. از این پیشنهاد صرف نظر می‌کنم.',
+    'صرف‌نظر می‌کنم',
+    'می‌پذیرم',
+    'پذیرفتم',
+    'قبول دارم',
+    'حق با شماست',
+    'درست میگی',
+    'بیخیال',
+    'منصرف شدم',
+    'باشه قبوله',
+    'وتو را قبول دارم',
+    'چشم',
+  ];
+  for (const ph of acceptPhrases) {
+    assert(isAcceptingVeto(ph), `expected isAcceptingVeto("${ph}") === true`);
+  }
+  const notAcceptPhrases = [
+    'قبول دارم نباید به مردم فشار بیاید؛ به‌شرطی اجرا کنیم که در کنارش یک جشن سلطنتی بگیریم تا روحیه شهر بالا برود.',
+    'قبول کن دیگه!',
+    'وتو را لغو کن',
+    'وتو رو بردار',
+    'باشه اما حداقل یک پله زیادش کن',
+    'حق با شماست ولی چون خزانه خالیه موقت اجرا کنیم',
+  ];
+  for (const ph of notAcceptPhrases) {
+    assert(!isAcceptingVeto(ph), `expected isAcceptingVeto("${ph}") === false`);
+  }
+
+  // (8a) Offline veto acceptance with ZWNJ clears pendingVeto and increases respect
+  const snap8 = getKingdomSnapshot(solo);
+  snap8.gold = 500;
+  snap8.popularity = 55;
+  snap8.taxLevel = 2;
+  const bOff = new KingBrain({ aiEnabled: false });
+  const vOff = await bOff.sendPlayerMessage('مالیات مردم را زیاد کن', snap8, 120);
+  assert(vOff.verdict === 'VETOED' && bOff.pendingVeto !== null, '8a setup should veto');
+  const rBeforeOff = bOff.respect;
+  const vCountBefore = bOff.vetoedCount;
+  const accOff = await bOff.sendPlayerMessage('درست می‌فرمایید، حق با شماست. از این پیشنهاد صرف‌نظر می‌کنم.', snap8, 125);
+  assert(accOff.vetoAccepted === true, '8a offline accept must set vetoAccepted=true');
+  assert(accOff.verdict === 'DISCUSS', `8a offline accept verdict should be DISCUSS, got ${accOff.verdict}`);
+  assert(bOff.pendingVeto === null, '8a offline accept MUST clear pendingVeto');
+  assert(bOff.respect > rBeforeOff, '8a offline accept must reward respect');
+  assert(bOff.vetoedCount === vCountBefore, '8a offline accept must not increment vetoedCount');
+
+  // (8b) Live API mock returning DISCUSS without vetoAccepted MUST STILL clear pendingVeto!
+  const origFetch = globalThis.fetch;
+  try {
+    let mockPayload: Record<string, unknown> = {};
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: async () => ({ model: 'mock', choices: [{ message: { content: JSON.stringify(mockPayload) } }] }),
+    })) as unknown as typeof fetch;
+
+    const bLive = new KingBrain({ aiEnabled: true, endpoint: 'https://mock.local', apiKey: 'k', model: 'mock' });
+    mockPayload = {
+      reply: 'این افزایش مالیات را وتو می‌کنم.',
+      verdict: 'VETOED', domain: 'king', mood: 'مقتدر', respectDelta: -2,
+      reasoning: 'فشار به مردم زیاد است', vetoOverturned: false, vetoTopic: 'افزایش مالیات', actions: [], citizens: [],
+    };
+    await bLive.sendPlayerMessage('مالیات مردم را زیاد کن', snap8, 200);
+    assert(bLive.pendingVeto !== null, '8b live VETOED must set pendingVeto');
+    assert(bLive.pendingVeto!.requestedAction?.type === 'tax', '8b live VETOED must infer requestedAction=tax');
+
+    // Live model replies DISCUSS and omits vetoAccepted (the exact original production bug!)
+    mockPayload = {
+      reply: 'سپاس از درک شما نایب‌السلطنه.',
+      verdict: 'DISCUSS', domain: 'shared', mood: 'خوشحال', respectDelta: 0,
+      reasoning: '', vetoOverturned: false, actions: [], citizens: [],
+    };
+    const rBeforeLive = bLive.respect;
+    const accLive = await bLive.sendPlayerMessage('درست می‌فرمایید، حق با شماست. از این پیشنهاد صرف نظر می‌کنم.', snap8, 210);
+    assert(accLive.vetoAccepted === true, '8b live accept must set vetoAccepted=true');
+    assert(bLive.pendingVeto === null, '8b live accept MUST clear pendingVeto even when model omits vetoAccepted');
+    assert(bLive.respect >= rBeforeLive + 3, '8b live accept must award at least +3 respect');
+
+    // (8c) Live VETOED even when model erroneously responds VETOED to an acceptance
+    mockPayload = {
+      reply: 'کاهش جیره را وتو می‌کنم.',
+      verdict: 'VETOED', domain: 'king', mood: 'نگران', respectDelta: -2,
+      reasoning: 'مردم گرسنه می‌مانند', vetoOverturned: false, vetoTopic: 'کاهش جیره', actions: [], citizens: [],
+    };
+    await bLive.sendPlayerMessage('جیره غذایی مردم را کم کن', snap8, 220);
+    const vcLive = bLive.vetoedCount;
+    mockPayload = {
+      reply: 'بسیار خب، وتو پابرجاست.',
+      verdict: 'VETOED', domain: 'king', mood: 'مقتدر', respectDelta: -1,
+      reasoning: '', vetoOverturned: false, actions: [], citizens: [],
+    };
+    const accErr = await bLive.sendPlayerMessage('وتو را قبول دارم، منصرف شدم.', snap8, 230);
+    assert(accErr.verdict === 'DISCUSS' && accErr.vetoAccepted === true, '8c must override false VETOED on accept');
+    assert(bLive.pendingVeto === null, '8c must clear pendingVeto');
+    assert(bLive.vetoedCount === vcLive, '8c must not double-count veto');
+
+    // (8d) Live VETOED -> subsequent offline fallback persuasion (even with legacy requestedAction=null!)
+    mockPayload = {
+      reply: 'افزایش مالیات رد شد.',
+      verdict: 'VETOED', domain: 'king', mood: 'مقتدر', respectDelta: -1,
+      reasoning: 'رضایت کافی نیست', vetoOverturned: false, vetoTopic: 'افزایش مالیات', actions: [], citizens: [],
+    };
+    await bLive.sendPlayerMessage('مالیات مردم را زیاد کن', snap8, 240);
+    bLive.pendingVeto!.requestedAction = null; // simulate legacy saved state
+    bLive.config.aiEnabled = false;
+    const overFb = await bLive.sendPlayerMessage(
+      'چون برای توسعه بازار و حصار به درآمد پایدار نیاز داریم، موقت مالیات را بالا ببریم و در عوض جشن بگیریم و جیره را بیشتر کنیم.',
+      snap8,
+      250,
+    );
+    assert(overFb.vetoOverturned === true, '8d offline fallback must overturn live veto with null requestedAction');
+    assert(bLive.pendingVeto === null, '8d pendingVeto must clear');
+    assert(overFb.actions.some((a) => a.type === 'tax'), '8d must infer and execute tax action');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  console.log('✓ Suite 8: Veto acceptance (offline + ZWNJ + live API + false-VETOED override + hybrid live->offline overturn) ALL OK');
 })().catch((e) => { console.error(e); process.exit(1); });

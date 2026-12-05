@@ -637,9 +637,279 @@ function unpackLcm4(
 }
 
 // ───────────── global-planar quantized unit decoder (LCUN v2) ─────────────
-export const PART = { torso: 0, armR: 1, armL: 2, legR: 3, legL: 4, horseA: 5, horseB: 6 };
-const SHOULDER = 0.415, HIP = 0.285;
+export const PART = { torso: 0, armR: 1, armL: 2, legR: 3, legL: 4, horseA: 5, horseB: 6, cape: 7 };
+const SHOULDER = 0.416, HIP = 0.282;
 const KNOWN_BONES = new Set([0, 2, 4, 5, 8, 9, 10, 32, 33, 34, 55, 56, 57, 58, 60, 61, 62, 63]);
+
+/**
+ * Lift dark raw glTF linear-baked vertex colors into vibrant, natural sRGB hues
+ * and classify per-vertex PBR properties (`tintMask`, `matClass`):
+ *   matClass: 0.0=cloth, 0.25=skin(SSS wrap), 0.48=hair/beard, 0.60=leather/wood, 0.86=steel, 1.0=gold
+ */
+const BARE_HEAD_UNITS = new Set(['peasant', 'slave', 'engineer', 'tunneler', 'slinger', 'ladderman']);
+const OPEN_FACE_UNITS = new Set(['lord', 'peasant', 'slave', 'engineer', 'tunneler', 'slinger', 'ladderman', 'archer']);
+const BELTED_UNITS = new Set([
+  'peasant', 'lord', 'archer', 'crossbowman', 'slinger', 'engineer', 'arabian_swordsman', 'spearman', 'ladderman',
+]);
+
+function enhanceUnitVertex(
+  unitName: string,
+  r: number,
+  g: number,
+  b: number,
+  x: number,
+  y: number,
+  z: number,
+): [number, number, number, number, number] {
+  const clamp = (v: number) => (v < 0 ? 0 : v > 255 ? 255 : v);
+
+  // 1) Exact shared human skin (133, 92, 64) across all 16 sculpted units
+  if (Math.abs(r - 133) <= 3 && Math.abs(g - 92) <= 3 && Math.abs(b - 64) <= 3) {
+    // Head zone detailing: natural hair cap, Sultan's royal beard, subtle neck/brow depth
+    if (y > 0.440 && Math.abs(x) < 0.048) {
+      if (unitName === 'lord') {
+        // Dark royal espresso hair on back & temples
+        if (y > 0.456 && z < -0.005) return [44, 30, 22, 0.0, 0.48];
+        if (y > 0.486 && Math.abs(x) > 0.024 && z < 0.008) return [48, 33, 24, 0.0, 0.48];
+        // Distinguished royal trimmed Persian beard & jawline
+        if (y > 0.443 && y < 0.467 && z > 0.004 && Math.abs(x) < 0.028) {
+          const chinFade = y < 0.461 || Math.abs(x) < 0.015;
+          if (chinFade) return [42, 28, 20, 0.0, 0.48];
+        }
+      } else if (BARE_HEAD_UNITS.has(unitName)) {
+        // Natural dark warm chestnut hair cap (replaces bald clay heads!)
+        const isCrown = y > 0.494;
+        const isBack = y > 0.462 && z < -0.004;
+        const isSide = y > 0.482 && Math.abs(x) > 0.023 && z < 0.007;
+        if (isCrown || isBack || isSide) {
+          const darkShift = unitName === 'engineer' ? 14 : unitName === 'tunneler' ? -10 : 0;
+          return [clamp(62 + darkShift), clamp(43 + darkShift), clamp(29 + darkShift), 0.0, 0.48];
+        }
+      } else if (y > 0.497 || (y > 0.466 && z < -0.011)) {
+        return [52, 37, 26, 0.0, 0.48];
+      }
+
+      // Warm sun-kissed Persian skin with gentle neck & brow sculpting
+      let sr = 226, sg = 176, sb = 136;
+      if (y < 0.455) { sr *= 0.85; sg *= 0.83; sb *= 0.81; } // chin/neck crease AO
+      else if (z > 0.016 && y > 0.478 && y < 0.488 && Math.abs(x) > 0.005 && Math.abs(x) < 0.020) {
+        sr *= 0.90; sg *= 0.88; sb *= 0.86; // soft eye-socket shade
+      } else if (z > 0.020 && y > 0.466 && y < 0.479) {
+        sr = Math.min(242, sr + 8); sg = Math.min(190, sg + 3); // warm cheek/nose bounce
+      }
+      return [sr, sg, sb, 0.0, 0.25];
+    }
+    // Hands & forearms: slightly warm-tanned natural skin
+    return [218, 168, 129, 0.0, 0.25];
+  }
+
+  // 2) Exact boots / dark leather shoes (51, 38, 28)
+  if (Math.abs(r - 51) <= 3 && Math.abs(g - 38) <= 3 && Math.abs(b - 28) <= 3) {
+    return [96, 68, 46, 0.0, 0.60];
+  }
+
+  // 3) Exact steel blades / iron helmets / weapons (42, 41, 42) — previously pitch-black!
+  if (Math.abs(r - 42) <= 3 && Math.abs(g - 41) <= 3 && Math.abs(b - 42) <= 3) {
+    if (unitName === 'assassin') return [126, 134, 146, 0.0, 0.84];
+    return [174, 183, 196, 0.0, 0.86];
+  }
+
+  // 4) Exact oiled walnut wood shafts / bows / ladders (65, 43, 24)
+  if (Math.abs(r - 65) <= 3 && Math.abs(g - 43) <= 3 && Math.abs(b - 24) <= 3) {
+    return [128, 87, 52, 0.0, 0.58];
+  }
+
+  // 5) Royal Gold crown / pauldrons / filigree on King
+  if (
+    (Math.abs(r - 219) <= 5 && Math.abs(g - 173) <= 5 && Math.abs(b - 61) <= 5) ||
+    (Math.abs(r - 184) <= 5 && Math.abs(g - 148) <= 5 && Math.abs(b - 56) <= 5)
+  ) {
+    const hi = r > 200;
+    return [hi ? 248 : 226, hi ? 208 : 184, hi ? 84 : 70, 0.0, 1.0];
+  }
+
+  // 6) Glowing flame on fire_thrower
+  if (r > 240 && g > 120 && b < 60) {
+    return [255, 168, 62, 0.0, 0.0];
+  }
+
+  // 7) Bright polished plate steel (e.g. swordsman armor)
+  if (Math.abs(r - g) <= 8 && Math.abs(g - b) <= 8 && r >= 108) {
+    const base = Math.min(226, r * 1.36);
+    return [base - 2, base + 1, Math.min(234, base + 7), 0.0, 0.90];
+  }
+
+  // 8) Crisp woven waist belt accent separating tunic from trousers
+  if (BELTED_UNITS.has(unitName) && y >= 0.278 && y <= 0.301 && Math.abs(x) < 0.056) {
+    if (unitName === 'lord' && Math.abs(x) < 0.015 && z > 0.014) {
+      return [246, 204, 80, 0.0, 1.0]; // gleaming royal gold belt buckle!
+    }
+    return [unitName === 'lord' ? 74 : 84, unitName === 'lord' ? 46 : 58, unitName === 'lord' ? 30 : 38, 0.0, 0.62];
+  }
+
+  // 9) Subtle woven collar rim on peasants for sharper neckline readability
+  if (unitName === 'peasant' && y >= 0.422 && y <= 0.440 && Math.abs(x) < 0.036) {
+    return [230, 218, 194, 0.35, 0.0];
+  }
+
+  // 10) Fabric / tunics / trousers / cloaks — smooth tonal lift + crisp saturation
+  let lr = Math.pow(Math.max(0.01, r / 255), 0.72) * 255;
+  let lg = Math.pow(Math.max(0.01, g / 255), 0.72) * 255;
+  let lb = Math.pow(Math.max(0.01, b / 255), 0.72) * 255;
+  const lum = lr * 0.299 + lg * 0.587 + lb * 0.114;
+  const sat = unitName === 'lord' ? 1.38 : unitName === 'assassin' ? 1.05 : 1.24;
+  lr = clamp(lum + (lr - lum) * sat);
+  lg = clamp(lum + (lg - lum) * sat);
+  lb = clamp(lum + (lb - lum) * sat);
+
+  // Cloth-only tint mask: protects skin, hair, boots, wood, steel & gold from muddy tinting!
+  let tintMask = 0.0;
+  if (unitName === 'peasant') {
+    // Neutralized crisp ivory base so diverse 8-color citizen palette multiplies cleanly!
+    const isUpperTunic = y >= 0.300 && !(Math.abs(r - 79) <= 4 && Math.abs(g - 64) <= 4 && Math.abs(b - 46) <= 4);
+    if (isUpperTunic) {
+      const shade = Math.min(238, Math.max(176, lum * 1.16));
+      return [shade, shade * 0.985, shade * 0.955, 1.0, 0.0];
+    }
+    // Slightly varied natural wool trousers
+    return [clamp(lr * 0.92), clamp(lg * 0.90), clamp(lb * 0.88), 0.22, 0.0];
+  } else if (unitName === 'lord') {
+    // Rich imperial amethyst-purple robe (untinted so King NEVER turns muddy yellow!)
+    return [lr, lg, lb, 0.0, 0.0];
+  } else if (y > 0.298) {
+    // Subtle faction tint ONLY on soldiers' upper tunic/tabard fabric
+    tintMask = unitName === 'assassin' ? 0.2 : 0.62;
+  }
+  return [lr, lg, lb, tintMask, 0.0];
+}
+
+/** Add subtle stylized eyes & brows flush against exposed human faces (zero uncanny clutter). */
+function buildFaceAccents(isKing: boolean): THREE.BufferGeometry[] {
+  const parts: THREE.BufferGeometry[] = [];
+  const eyeCol = 0x20150e;
+  const browCol = isKing ? 0x2a1c14 : 0x3b281c;
+  for (const sx of [-0.0095, 0.0095]) {
+    const eye = new THREE.SphereGeometry(0.0031, 6, 5);
+    eye.scale(1.05, 0.9, 0.55);
+    eye.translate(sx, 0.480, 0.0258);
+    parts.push(tagGeo(eye, eyeCol, 0, [0, 0, 0], 0.0, 0.60, 1.0));
+
+    const brow = new THREE.BoxGeometry(0.0076, 0.0020, 0.0020);
+    brow.rotateZ(sx > 0 ? (isKing ? -0.10 : -0.04) : (isKing ? 0.10 : 0.04));
+    brow.translate(sx, 0.4852, 0.0254);
+    parts.push(tagGeo(brow, browCol, 0, [0, 0, 0], 0.0, 0.48, 1.0));
+  }
+  return parts;
+}
+
+/** Build a sculpted flowing double-sided royal crimson-burgundy velvet cape + gold trim + crown ruby for Sultan Farhad Shah. */
+function buildKingRegalia(): THREE.BufferGeometry[] {
+  const parts: THREE.BufferGeometry[] = [];
+
+  // Flowing multi-segment curved royal cape (aPart = 7.0 -> organic wind sway in shader!)
+  const cols = 6, rows = 8;
+  const pos: number[] = [];
+  const col: number[] = [];
+  const pa: number[] = [];
+  const pv: number[] = [];
+  const am: number[] = [];
+  const idx: number[] = [];
+  const tc = new THREE.Color();
+
+  const pushLayer = (zOff: number, flip: boolean) => {
+    const base = pos.length / 3;
+    for (let r = 0; r <= rows; r++) {
+      const v = r / rows; // 0 = shoulders, 1 = hem
+      const halfW = 0.056 + v * 0.044 + Math.sin(v * Math.PI) * 0.008;
+      const y = 0.422 - v * 0.352;
+      const zCenter = -0.049 - v * 0.052 - v * v * 0.016 + zOff;
+      for (let c = 0; c <= cols; c++) {
+        const u = (c / cols) * 2 - 1; // -1 .. +1
+        const x = u * halfW;
+        // Soft U-wrap around shoulders + subtle vertical drape folds
+        const wrap = (1 - u * u) * -0.013 * (1 - v * 0.35);
+        const fold = Math.sin(u * Math.PI * 2.0) * 0.0045 * v;
+        pos.push(x, y, zCenter + wrap + fold);
+
+        const isHem = r >= rows - 1 || (v > 0.12 && (c === 0 || c === cols));
+        const isGoldBand = r === rows || (c === 0 || c === cols);
+        if (isGoldBand) {
+          tc.setRGB(246 / 255, 204 / 255, 82 / 255, THREE.SRGBColorSpace);
+          am.push(0.0, 1.0, v);
+        } else if (isHem) {
+          tc.setRGB(214 / 255, 168 / 255, 62 / 255, THREE.SRGBColorSpace);
+          am.push(0.0, 0.92, v);
+        } else if (!flip) {
+          // Outer plush imperial crimson velvet with vertical fold shade
+          const s = 0.88 + 0.14 * (1 - v * 0.45) + Math.cos(u * Math.PI * 2.0) * 0.06;
+          tc.setRGB(Math.min(1, (162 * s) / 255), Math.min(1, (28 * s) / 255), Math.min(1, (48 * s) / 255), THREE.SRGBColorSpace);
+          am.push(0.0, 0.0, v);
+        } else {
+          // Deep royal plum-burgundy inner lining
+          tc.setRGB(96 / 255, 24 / 255, 44 / 255, THREE.SRGBColorSpace);
+          am.push(0.0, 0.0, v);
+        }
+        col.push(tc.r, tc.g, tc.b);
+        pa.push(7.0);
+        pv.push(0, 0.422, -0.049);
+      }
+    }
+    const stride = cols + 1;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const a = base + r * stride + c;
+        const b = a + 1;
+        const d = a + stride;
+        const e = d + 1;
+        if (flip) {
+          idx.push(a, b, d, b, e, d);
+        } else {
+          idx.push(a, d, b, b, d, e);
+        }
+      }
+    }
+  };
+  pushLayer(-0.0025, false); // outer back face (normals point -Z)
+  pushLayer(0.0025, true);   // inner front face (normals point +Z)
+
+  const cape = new THREE.BufferGeometry();
+  cape.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
+  cape.setAttribute('color', new THREE.BufferAttribute(new Float32Array(col), 3));
+  cape.setAttribute('aPart', new THREE.BufferAttribute(new Float32Array(pa), 1));
+  cape.setAttribute('aPivot', new THREE.BufferAttribute(new Float32Array(pv), 3));
+  cape.setAttribute('aMat', new THREE.BufferAttribute(new Float32Array(am), 3));
+  cape.setIndex(idx);
+  cape.computeVertexNormals();
+  parts.push(cape);
+
+  // Golden imperial shoulder clasps anchoring the royal cape
+  for (const sx of [-0.052, 0.052]) {
+    const clasp = new THREE.SphereGeometry(0.0115, 8, 6);
+    clasp.scale(1.15, 0.72, 1.15);
+    clasp.translate(sx, 0.425, -0.022);
+    parts.push(tagGeo(clasp, 0xf6cc52, 0, [0, 0, 0], 0.0, 1.0, 1.0));
+  }
+
+  // Crimson velvet inner royal crown cushion + gleaming front ruby gem
+  const cap = new THREE.SphereGeometry(0.029, 10, 7);
+  cap.scale(1.0, 0.65, 1.0);
+  cap.translate(0, 0.512, -0.004);
+  parts.push(tagGeo(cap, 0x9e1c30, 0, [0, 0, 0], 0.0, 0.0, 1.0));
+
+  const ruby = new THREE.OctahedronGeometry(0.0056, 0);
+  ruby.scale(0.9, 1.15, 0.65);
+  ruby.translate(0, 0.514, 0.031);
+  parts.push(tagGeo(ruby, 0xe11d48, 0, [0, 0, 0], 0.0, 0.95, 1.0));
+
+  // Royal trimmed mustache & pointed chin beard accent for dignified Sultan silhouette
+  const beard = new THREE.ConeGeometry(0.016, 0.022, 7);
+  beard.rotateX(Math.PI);
+  beard.scale(1.05, 0.85, 0.68);
+  beard.translate(0, 0.449, 0.019);
+  parts.push(tagGeo(beard, 0x2a1c14, 0, [0, 0, 0], 0.0, 0.48, 1.0));
+
+  return parts;
+}
 
 function unpackGlobalPlanarUnits(
   units: LcmMeta['units'],
@@ -666,6 +936,7 @@ function unpackGlobalPlanarUnits(
     const col = new Float32Array(V * 3);
     const part = new Float32Array(V);
     const piv = new Float32Array(V * 3);
+    const matA = new Float32Array(V * 3);
 
     let qx = 0, qy = 0, qz = 0;
     for (let v = 0; v < V; v++) {
@@ -681,7 +952,10 @@ function unpackGlobalPlanarUnits(
       const nl2 = Math.hypot(nx, ny, nz) || 1;
       nrm[v * 3] = nx / nl2; nrm[v * 3 + 1] = ny / nl2; nrm[v * 3 + 2] = nz / nl2;
 
-      kCol.setRGB(slab[rOff + v] / 255, slab[gOff + v] / 255, slab[bOff + v] / 255, THREE.SRGBColorSpace);
+      const [er, eg, eb, tintMask, matClass] = enhanceUnitVertex(
+        name, slab[rOff + v], slab[gOff + v], slab[bOff + v], x, y, z,
+      );
+      kCol.setRGB(er / 255, eg / 255, eb / 255, THREE.SRGBColorSpace);
       col[v * 3] = kCol.r; col[v * 3 + 1] = kCol.g; col[v * 3 + 2] = kCol.b;
 
       const b = slab[bnOff + v];
@@ -692,8 +966,30 @@ function unpackGlobalPlanarUnits(
       else if (b >= 60 && b <= 63) p = 4;
       else if (!KNOWN_BONES.has(b) && y < 0.285 && y > 0.0) p = x >= 0 ? 3 : 4;
       part[v] = p;
-      if (p === 1 || p === 2) { piv[v * 3] = p === 1 ? 0.045 : -0.045; piv[v * 3 + 1] = SHOULDER; piv[v * 3 + 2] = -0.012; }
-      else if (p === 3 || p === 4) { piv[v * 3] = p === 3 ? 0.03 : -0.03; piv[v * 3 + 1] = HIP; }
+
+      let w = 1.0;
+      if (p === 1 || p === 2) {
+        piv[v * 3] = p === 1 ? 0.052 : -0.052;
+        piv[v * 3 + 1] = SHOULDER;
+        piv[v * 3 + 2] = -0.010;
+        // Smooth rounded deltoid bend across the upper-arm socket (prevents T-pose armpit pinching!)
+        if (b === 8 || b === 32) {
+          const ax = Math.abs(x);
+          const t = Math.max(0, Math.min(1, (ax - 0.036) / 0.036));
+          w = t * t * (3 - 2 * t);
+        }
+      } else if (p === 3 || p === 4) {
+        piv[v * 3] = p === 3 ? 0.031 : -0.031;
+        piv[v * 3 + 1] = HIP;
+        piv[v * 3 + 2] = 0.0;
+        if (y > 0.235) {
+          const t = Math.max(0, Math.min(1, (0.288 - y) / 0.053));
+          w = t * t * (3 - 2 * t);
+        }
+      }
+      matA[v * 3] = tintMask;
+      matA[v * 3 + 1] = matClass;
+      matA[v * 3 + 2] = w;
     }
 
     const idx = new Uint16Array(I);
@@ -703,15 +999,22 @@ function unpackGlobalPlanarUnits(
       idx[i] = curI;
     }
 
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
-    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
-    g.setAttribute('aPart', new THREE.BufferAttribute(part, 1));
-    g.setAttribute('aPivot', new THREE.BufferAttribute(piv, 3));
-    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    const baseGeo = new THREE.BufferGeometry();
+    baseGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    baseGeo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+    baseGeo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    baseGeo.setAttribute('aPart', new THREE.BufferAttribute(part, 1));
+    baseGeo.setAttribute('aPivot', new THREE.BufferAttribute(piv, 3));
+    baseGeo.setAttribute('aMat', new THREE.BufferAttribute(matA, 3));
+    baseGeo.setIndex(new THREE.BufferAttribute(idx, 1));
+
+    const extras: THREE.BufferGeometry[] = [];
+    if (OPEN_FACE_UNITS.has(name)) extras.push(...buildFaceAccents(name === 'lord'));
+    if (name === 'lord') extras.push(...buildKingRegalia());
+
+    const g = extras.length ? mergeSimpleGeos([baseGeo, ...extras]) : baseGeo;
     g.computeBoundingSphere();
-    g.boundingSphere!.radius = 0.9;
+    g.boundingSphere!.radius = 0.95;
     out.set(name, g);
     vCur += V; iCur += I;
   }
@@ -719,7 +1022,7 @@ function unpackGlobalPlanarUnits(
 
 /** Tiny zero-dependency indexed BufferGeometry merger (replaces three/examples BufferGeometryUtils). */
 function mergeSimpleGeos(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
-  const attrs = ['position', 'normal', 'color', 'aPart', 'aPivot'] as const;
+  const attrs = ['position', 'normal', 'color', 'aPart', 'aPivot', 'aMat'] as const;
   let totV = 0, totI = 0;
   for (const g of parts) {
     totV += g.getAttribute('position').count;
@@ -752,75 +1055,86 @@ function mergeSimpleGeos(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   return out;
 }
 
-function tagGeo(g: THREE.BufferGeometry, color: number, part: number, pivot: [number, number, number]) {
+function tagGeo(
+  g: THREE.BufferGeometry,
+  color: number,
+  part: number,
+  pivot: [number, number, number],
+  tintMask = 0.0,
+  matClass = 0.0,
+  limbWeight = 1.0,
+) {
   g.deleteAttribute('uv');
   const n = g.getAttribute('position').count;
-  const col = new THREE.Color(color).convertSRGBToLinear();
+  const col = new THREE.Color().setHex(color, THREE.SRGBColorSpace);
   const c = new Float32Array(n * 3), pa = new Float32Array(n).fill(part), pv = new Float32Array(n * 3);
+  const am = new Float32Array(n * 3);
   for (let i = 0; i < n; i++) {
     c[i * 3] = col.r; c[i * 3 + 1] = col.g; c[i * 3 + 2] = col.b;
     pv.set(pivot, i * 3);
+    am[i * 3] = tintMask; am[i * 3 + 1] = matClass; am[i * 3 + 2] = limbWeight;
   }
   g.setAttribute('color', new THREE.BufferAttribute(c, 3));
   g.setAttribute('aPart', new THREE.BufferAttribute(pa, 1));
   g.setAttribute('aPivot', new THREE.BufferAttribute(pv, 3));
+  g.setAttribute('aMat', new THREE.BufferAttribute(am, 3));
   return g;
 }
 
 /** Sculpted original horse (desert stallion or armored knight charger). */
 function buildHorse(armored: boolean): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
-  const coat = armored ? 0x4b3526 : 0x7c4e29;
-  const mane = armored ? 0x1d140e : 0x2b1b10;
-  const cloth = armored ? 0xd9d2c5 : 0xc29e65;
-  const steel = 0x8b95a1;
+  const coat = armored ? 0x5d412e : 0x986135;
+  const mane = armored ? 0x221710 : 0x321f13;
+  const cloth = armored ? 0xe6dfd2 : 0xd6b278;
+  const steel = 0xb4bfcc;
 
   const body = new THREE.CapsuleGeometry(0.105, 0.38, 5, 10);
   body.rotateX(Math.PI / 2); body.translate(0, 0.33, 0);
-  parts.push(tagGeo(body, coat, 0, [0, 0, 0]));
+  parts.push(tagGeo(body, coat, 0, [0, 0, 0], 0.0, 0.48));
 
   const chest = new THREE.SphereGeometry(0.11, 8, 6);
   chest.scale(0.95, 1.0, 1.15); chest.translate(0, 0.34, 0.19);
-  parts.push(tagGeo(chest, armored ? steel : coat, 0, [0, 0, 0]));
+  parts.push(tagGeo(chest, armored ? steel : coat, 0, [0, 0, 0], 0.0, armored ? 0.88 : 0.48));
 
   const saddle = new THREE.BoxGeometry(0.225, armored ? 0.19 : 0.11, armored ? 0.44 : 0.24);
   saddle.translate(0, armored ? 0.31 : 0.37, -0.01);
-  parts.push(tagGeo(saddle, cloth, 0, [0, 0, 0]));
+  parts.push(tagGeo(saddle, cloth, 0, [0, 0, 0], 0.72, 0.0));
 
   const seat = new THREE.BoxGeometry(0.17, 0.04, 0.17);
   seat.translate(0, 0.44, -0.02);
-  parts.push(tagGeo(seat, 0x3b2313, 0, [0, 0, 0]));
+  parts.push(tagGeo(seat, 0x4f311c, 0, [0, 0, 0], 0.0, 0.60));
 
   const neck = new THREE.CapsuleGeometry(0.058, 0.19, 4, 8);
   neck.rotateX(-0.82); neck.translate(0, 0.46, 0.25);
-  parts.push(tagGeo(neck, armored ? steel : coat, 0, [0, 0, 0]));
+  parts.push(tagGeo(neck, armored ? steel : coat, 0, [0, 0, 0], 0.0, armored ? 0.88 : 0.48));
 
   const maneBox = new THREE.BoxGeometry(0.032, 0.19, 0.045);
   maneBox.rotateX(-0.82); maneBox.translate(0, 0.5, 0.21);
-  parts.push(tagGeo(maneBox, mane, 0, [0, 0, 0]));
+  parts.push(tagGeo(maneBox, mane, 0, [0, 0, 0], 0.0, 0.48));
 
   const head = new THREE.CapsuleGeometry(0.046, 0.14, 4, 8);
   head.rotateX(Math.PI / 2 - 0.38); head.translate(0, 0.54, 0.38);
-  parts.push(tagGeo(head, coat, 0, [0, 0, 0]));
+  parts.push(tagGeo(head, coat, 0, [0, 0, 0], 0.0, 0.48));
 
   if (armored) {
     const chanfron = new THREE.BoxGeometry(0.06, 0.035, 0.15);
     chanfron.rotateX(0.38); chanfron.translate(0, 0.57, 0.39);
-    parts.push(tagGeo(chanfron, steel, 0, [0, 0, 0]));
+    parts.push(tagGeo(chanfron, steel, 0, [0, 0, 0], 0.0, 0.90));
     const goldTrim = new THREE.BoxGeometry(0.232, 0.03, 0.45);
     goldTrim.translate(0, 0.22, -0.01);
-    parts.push(tagGeo(goldTrim, 0xd4a243, 0, [0, 0, 0]));
+    parts.push(tagGeo(goldTrim, 0xf2c652, 0, [0, 0, 0], 0.0, 1.0));
   }
 
   for (const sx of [-0.028, 0.028]) {
     const ear = new THREE.ConeGeometry(0.015, 0.05, 5);
     ear.translate(sx, 0.61, 0.32);
-    parts.push(tagGeo(ear, mane, 0, [0, 0, 0]));
+    parts.push(tagGeo(ear, mane, 0, [0, 0, 0], 0.0, 0.48));
   }
 
   const tail = new THREE.CapsuleGeometry(0.024, 0.18, 3, 6);
   tail.rotateX(0.42); tail.translate(0, 0.29, -0.34);
-  parts.push(tagGeo(tail, mane, 0, [0, 0, 0]));
+  parts.push(tagGeo(tail, mane, 0, [0, 0, 0], 0.0, 0.48));
 
   const legs: [number, number, number][] = [
     [0.064, 0.22, 5], [-0.064, 0.22, 6],
@@ -829,10 +1143,10 @@ function buildHorse(armored: boolean): THREE.BufferGeometry {
   for (const [x, z, p] of legs) {
     const l = new THREE.CylinderGeometry(0.03, 0.021, 0.28, 6);
     l.translate(x, 0.14, z);
-    parts.push(tagGeo(l, coat, p, [x, 0.28, z]));
+    parts.push(tagGeo(l, coat, p, [x, 0.28, z], 0.0, 0.48));
     const hoof = new THREE.CylinderGeometry(0.023, 0.025, 0.04, 6);
     hoof.translate(x, 0.02, z);
-    parts.push(tagGeo(hoof, 0x1a120c, p, [x, 0.28, z]));
+    parts.push(tagGeo(hoof, 0x241912, p, [x, 0.28, z], 0.0, 0.60));
   }
   const g = mergeSimpleGeos(parts);
   g.computeBoundingSphere();
@@ -842,61 +1156,72 @@ function buildHorse(armored: boolean): THREE.BufferGeometry {
 
 function buildFallbackBody(): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
-  const torso = new THREE.BoxGeometry(0.1, 0.17, 0.06); torso.translate(0, 0.37, 0); parts.push(tagGeo(torso, 0x8a6a4a, 0, [0, 0, 0]));
-  const head = new THREE.SphereGeometry(0.04, 8, 6); head.translate(0, 0.5, 0); parts.push(tagGeo(head, 0xc59a72, 0, [0, 0, 0]));
-  const al = new THREE.BoxGeometry(0.17, 0.035, 0.035); al.translate(0.13, 0.41, 0); parts.push(tagGeo(al, 0xc59a72, 1, [0.045, SHOULDER, 0]));
-  const ar = new THREE.BoxGeometry(0.17, 0.035, 0.035); ar.translate(-0.13, 0.41, 0); parts.push(tagGeo(ar, 0xc59a72, 2, [-0.045, SHOULDER, 0]));
-  const ll = new THREE.BoxGeometry(0.04, 0.2, 0.04); ll.translate(0.03, 0.15, 0); parts.push(tagGeo(ll, 0x5a4632, 3, [0.03, HIP, 0]));
-  const lr = new THREE.BoxGeometry(0.04, 0.2, 0.04); lr.translate(-0.03, 0.15, 0); parts.push(tagGeo(lr, 0x5a4632, 4, [-0.03, HIP, 0]));
+  const torso = new THREE.BoxGeometry(0.1, 0.17, 0.06); torso.translate(0, 0.37, 0); parts.push(tagGeo(torso, 0xcab999, 0, [0, 0, 0], 1.0, 0.0));
+  const head = new THREE.SphereGeometry(0.04, 8, 6); head.translate(0, 0.5, 0); parts.push(tagGeo(head, 0xe0ae86, 0, [0, 0, 0], 0.0, 0.25));
+  const al = new THREE.BoxGeometry(0.17, 0.035, 0.035); al.translate(0.13, 0.41, 0); parts.push(tagGeo(al, 0xe0ae86, 1, [0.052, SHOULDER, 0], 0.0, 0.25));
+  const ar = new THREE.BoxGeometry(0.17, 0.035, 0.035); ar.translate(-0.13, 0.41, 0); parts.push(tagGeo(ar, 0xe0ae86, 2, [-0.052, SHOULDER, 0], 0.0, 0.25));
+  const ll = new THREE.BoxGeometry(0.04, 0.2, 0.04); ll.translate(0.03, 0.15, 0); parts.push(tagGeo(ll, 0x6b5642, 3, [0.03, HIP, 0], 0.0, 0.0));
+  const lr = new THREE.BoxGeometry(0.04, 0.2, 0.04); lr.translate(-0.03, 0.15, 0); parts.push(tagGeo(lr, 0x6b5642, 4, [-0.03, HIP, 0], 0.0, 0.0));
   const g = mergeSimpleGeos(parts);
   g.computeBoundingSphere(); g.boundingSphere!.radius = 0.9;
   return g;
 }
 
-/** Articulated procedural animation shader (original to this project; no Mixamo / 0 A.D. clips). */
+/** Articulated procedural animation & stylized PBR shader for human units, King cape, and horses. */
 const ANIM_HEAD = /* glsl */ `
-attribute float aPart; attribute vec3 aPivot; attribute vec4 aAnim;
+attribute float aPart; attribute vec3 aPivot; attribute vec4 aAnim; attribute vec3 aMat;
 mat3 rotX(float a){float c=cos(a),s=sin(a);return mat3(1.,0.,0., 0.,c,s, 0.,-s,c);}
 mat3 rotY(float a){float c=cos(a),s=sin(a);return mat3(c,0.,-s, 0.,1.,0., s,0.,c);}
 mat3 rotZ(float a){float c=cos(a),s=sin(a);return mat3(c,s,0., -s,c,0., 0.,0.,1.);}
-mat3 animR; vec3 animPiv; vec3 animBob; mat3 animF; vec3 animFP;
+mat3 animR; vec3 animPiv; vec3 animBob; mat3 animF; vec3 animFP; vec3 animExtra;
 void computeAnim(){
   float ph=aAnim.x, st=aAnim.y, amp=aAnim.z, fall=aAnim.w;
   float sw=sin(ph*6.2831853);
+  float w=aMat.z;
   float a=0.0, low=0.0, yaw=0.0;
-  animR=mat3(1.0); animPiv=aPivot; animBob=vec3(0.0); animF=mat3(1.0); animFP=vec3(0.0,0.06,0.0);
+  animR=mat3(1.0); animPiv=aPivot; animBob=vec3(0.0); animF=mat3(1.0); animFP=vec3(0.0,0.06,0.0); animExtra=vec3(0.0);
   float side = (aPart==1.0||aPart==3.0) ? 1.0 : -1.0;
   if(aPart>0.5 && aPart<2.5){
-    low=1.24;
-    if(st<0.5){ a=sw*0.05; low=1.24+sw*0.02; }
-    else if(st<1.5){ a=-sw*0.82*side*amp; low=1.18; }
+    // Relaxed natural rest angle (1.07 rad vs harsh 1.24) + smooth deltoid weight w!
+    low=1.07;
+    if(st<0.5){ a=sw*0.045; low=1.07+sw*0.018; }
+    else if(st<1.5){ a=-sw*0.76*side*amp; low=1.04; }
     else if(st<2.5){
       float k=fract(ph);
       float strike=smoothstep(0.0,0.75,pow(k,2.4));
-      if(side>0.0){ low=0.22; a=mix(-2.55,-0.1,strike); yaw=mix(-0.25,0.28,strike); }
-      else { low=0.82; a=-0.55+sin(k*6.283)*0.12; }
+      if(side>0.0){ low=0.22; a=mix(-2.45,-0.1,strike); yaw=mix(-0.24,0.26,strike); }
+      else { low=0.76; a=-0.52+sin(k*6.283)*0.12; }
     }
-    else if(st>3.5 && st<4.5){ low=0.34; a=-1.05+sw*0.06; }
-    else if(st>4.5 && st<5.5){ low=0.52; a=-0.88+sw*0.08*amp; }
-    else if(st>5.5 && st<6.5){ low=0.12; a=-1.45+(side<0.0 ? 0.04 : max(0.0,sw)*0.32); }
-    else if(st>6.5){ low=0.52; a=-0.98+sw*0.42*side; }
-    animR = rotY(yaw)*rotX(a)*rotZ(-side*low);
+    else if(st>3.5 && st<4.5){ low=0.34; a=-1.02+sw*0.06; }
+    else if(st>4.5 && st<5.5){ low=0.48; a=-0.86+sw*0.08*amp; }
+    else if(st>5.5 && st<6.5){ low=0.14; a=-1.42+(side<0.0 ? 0.04 : max(0.0,sw)*0.30); }
+    else if(st>6.5){ low=0.48; a=-0.94+sw*0.38*side; }
+    animR = rotY(yaw*w)*rotX(a*w)*rotZ(-side*low*w);
   } else if(aPart>2.5 && aPart<4.5){
-    if((st>0.5 && st<1.5) || (st>3.5 && st<4.5)) a=sw*0.86*side*amp;
-    animR=rotX(a);
-  } else if(aPart>4.5){
+    if((st>0.5 && st<1.5) || (st>3.5 && st<4.5)) a=sw*0.80*side*amp;
+    animR=rotX(a*w);
+  } else if(aPart>4.5 && aPart<6.5){
     float s2 = aPart==5.0 ? 1.0 : -1.0;
-    a = sw*0.95*s2*amp;
+    a = sw*0.92*s2*amp;
     animR=rotX(a);
+  } else if(aPart>6.5){
+    // King's flowing royal velvet cape: gentle desert breeze while standing, billowing stride when moving!
+    float walkLift = (st>0.5 && st<1.5) ? 0.24*amp + abs(sw)*0.09*amp : 0.04;
+    float breeze = sin(ph*6.2831853 + position.x*14.0 - w*4.2) * (0.012 + 0.016*amp) * w * w;
+    animR = rotX(-(walkLift + sin(ph*6.2831853)*0.035) * w);
+    animExtra = vec3(0.0, 0.0, -breeze);
   } else {
-    if(st<0.5) animBob=vec3(0.0,sw*0.004,0.0);
+    if(st<0.5) {
+      float breath = smoothstep(0.28, 0.44, position.y);
+      animBob=vec3(0.0, sw*0.0045*breath, 0.0);
+    }
     if(st>1.5 && st<2.5){
       float k=fract(ph);
       animF = rotY(mix(-0.18,0.18,pow(k,2.2)));
     }
   }
-  if((st>0.5&&st<1.5)||(st>3.5&&st<4.5)) animBob=vec3(0.0,abs(sw)*0.015*amp,0.0);
-  if(st>4.5&&st<5.5) animBob=vec3(0.0,abs(sw)*0.018*amp,0.0);
+  if((st>0.5&&st<1.5)||(st>3.5&&st<4.5)) animBob=vec3(0.0,abs(sw)*0.014*amp,0.0);
+  if(st>4.5&&st<5.5) animBob=vec3(0.0,abs(sw)*0.017*amp,0.0);
   if(st>2.5&&st<3.5){
     float e=1.0-pow(1.0-clamp(fall,0.0,1.0),3.0);
     animF=rotX(-1.52*e);
@@ -906,21 +1231,75 @@ void computeAnim(){
 
 export function injectAnim(mat: THREE.Material, depth = false) {
   mat.onBeforeCompile = (sh) => {
-    sh.vertexShader = ANIM_HEAD + '\n' + sh.vertexShader;
+    sh.vertexShader = ANIM_HEAD + (depth ? '\n' : '\nvarying float vMatClass;\nvarying float vVertAO;\n') + sh.vertexShader;
     if (!depth) {
       sh.vertexShader = sh.vertexShader.replace(
         '#include <beginnormal_vertex>',
         'computeAnim(); vec3 objectNormal = animF*(animR*vec3(normal));\n#ifdef USE_TANGENT\nvec3 objectTangent = vec3(tangent.xyz);\n#endif',
+      );
+      sh.vertexShader = sh.vertexShader.replace(
+        '#include <color_vertex>',
+        `#if defined( USE_COLOR ) || defined( USE_COLOR_ALPHA ) || defined( USE_INSTANCING_COLOR ) || defined( USE_BATCHING_COLOR )
+          vColor = vec4( 1.0 );
+        #endif
+        #ifdef USE_COLOR_ALPHA
+          vColor *= color;
+        #elif defined( USE_COLOR )
+          vColor.rgb *= color;
+        #endif
+        #ifdef USE_INSTANCING_COLOR
+          vColor.rgb *= mix( vec3( 1.0 ), instanceColor.rgb, aMat.x );
+        #endif
+        #ifdef USE_BATCHING_COLOR
+          vColor *= getBatchingColor( getIndirectIndex( gl_DrawID ) );
+        #endif
+        vColor.rgb *= mix( 1.0, 0.72, clamp( aAnim.w, 0.0, 1.0 ) );
+        vMatClass = aMat.y;
+        vVertAO = mix( 0.80, 1.05, smoothstep( 0.0, 0.44, position.y ) );`,
+      );
+      sh.fragmentShader = 'varying float vMatClass;\nvarying float vVertAO;\n' + sh.fragmentShader;
+      sh.fragmentShader = sh.fragmentShader.replace(
+        '#include <color_fragment>',
+        '#include <color_fragment>\ndiffuseColor.rgb *= vVertAO;',
+      );
+      sh.fragmentShader = sh.fragmentShader.replace(
+        '#include <roughnessmap_fragment>',
+        `float roughnessFactor = 0.84;
+        if (vMatClass > 0.94) roughnessFactor = 0.21;
+        else if (vMatClass > 0.76) roughnessFactor = 0.27;
+        else if (vMatClass > 0.54) roughnessFactor = 0.50;
+        else if (vMatClass > 0.40) roughnessFactor = 0.56;
+        else if (vMatClass > 0.16) roughnessFactor = 0.62;`,
+      );
+      sh.fragmentShader = sh.fragmentShader.replace(
+        '#include <metalnessmap_fragment>',
+        `float metalnessFactor = 0.02;
+        if (vMatClass > 0.94) metalnessFactor = 0.86;
+        else if (vMatClass > 0.76) metalnessFactor = 0.76;
+        else if (vMatClass > 0.54) metalnessFactor = 0.06;`,
+      );
+      sh.fragmentShader = sh.fragmentShader.replace(
+        '#include <opaque_fragment>',
+        `// Warm subsurface wrap bounce on human skin (prevents harsh flat shadows on faces!)
+        if (vMatClass > 0.16 && vMatClass < 0.34) {
+          outgoingLight += diffuseColor.rgb * vec3(0.14, 0.08, 0.055);
+        }
+        // Subtle warm desert-sun Fresnel rim so human silhouettes pop cleanly over sand & stone
+        float rimN = 1.0 - clamp(abs(dot(normalize(normal), normalize(vViewPosition))), 0.0, 1.0);
+        float rimPow = pow(rimN, 3.1);
+        float rimStr = vMatClass > 0.76 ? 0.24 : (vMatClass > 0.16 && vMatClass < 0.34 ? 0.12 : 0.085);
+        outgoingLight += vec3(1.0, 0.90, 0.72) * rimPow * rimStr;
+        #include <opaque_fragment>`,
       );
     } else {
       sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', 'computeAnim();\n#include <begin_vertex>');
     }
     sh.vertexShader = sh.vertexShader.replace(
       '#include <begin_vertex>',
-      'vec3 transformed = animF*((animR*(position-animPiv))+animPiv-animFP)+animFP+animBob;',
+      'vec3 transformed = animF*((animR*(position-animPiv))+animPiv-animFP+animExtra)+animFP+animBob;',
     );
   };
-  mat.customProgramCacheKey = () => 'anim_v2_' + (depth ? 'd' : 'm');
+  mat.customProgramCacheKey = () => 'anim_v3_pbr_' + (depth ? 'd' : 'm');
 }
 
 export function injectFlagWave(mat: THREE.Material, uTime: { value: number }) {
