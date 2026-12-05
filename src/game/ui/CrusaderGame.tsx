@@ -5,16 +5,20 @@ import {
   ChevronDown,
   ChevronUp,
   Coins,
+  Crosshair,
   Crown,
+  Download,
   Eye,
   EyeOff,
   Film,
+  Flame,
   LogOut,
   Maximize2,
   MessageSquare,
   Minimize2,
   MoreHorizontal,
   Music,
+  Package,
   Pause,
   Play,
   RotateCcw,
@@ -22,7 +26,10 @@ import {
   Smartphone,
   Smile,
   Sprout,
+  Upload,
+  User,
   Users,
+  X,
 } from 'lucide-react';
 import { Controller } from '../controller';
 import type { UIState } from '../controller';
@@ -49,6 +56,7 @@ export interface Props {
 const CrusaderGame: React.FC<Props> = ({ onExit }) => {
   const hostRef = useRef<HTMLDivElement>(null);
   const ctrlRef = useRef<Controller | null>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
   const [ui, setUi] = useState<UIState | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [showAiCfg, setShowAiCfg] = useState(false);
@@ -411,7 +419,38 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
                 <Save className="w-3.5 h-3.5 shrink-0 text-emerald-300/90" />
                 <span>ذخیره الآن</span>
               </button>
+              <button
+                type="button"
+                onClick={() => { c?.exportSave(); }}
+                className="py-1.5 px-2 rounded-lg border bg-white/5 hover:bg-white/12 border-white/10 text-stone-200 cursor-pointer transition inline-flex items-center justify-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5 shrink-0 text-sky-300/90" />
+                <span>خروجی فایل</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => importInputRef.current?.click()}
+                className="py-1.5 px-2 rounded-lg border bg-white/5 hover:bg-white/12 border-white/10 text-stone-200 cursor-pointer transition inline-flex items-center justify-center gap-1.5"
+              >
+                <Upload className="w-3.5 h-3.5 shrink-0 text-amber-300/90" />
+                <span>ورود فایل</span>
+              </button>
             </div>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (!file || !c) return;
+                file.text().then((txt) => {
+                  void c.importSave(txt);
+                  setMenuOpen(false);
+                }).catch(() => c.notify('خواندن فایل ذخیره ممکن نشد', 'err'));
+              }}
+            />
 
             {/* AI Brain Settings (collapsible, no model/provider branding exposed) */}
             <div className="pt-2 border-t border-white/10">
@@ -487,7 +526,7 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
             </div>
 
             <div className="text-[9.5px] text-stone-500 leading-relaxed pt-0.5">
-              دوربین: کشیدن چپ (حرکت) • کشیدن راست یا Q/E (چرخش) • اسکرول/پینچ (زوم) • Enter (چت شاه)
+              دوربین: کشیدن چپ (حرکت) • راست یا Q/E (چرخش) • کلیک (بازرسی) • F (دنبال) • M (صدا) • Enter (چت شاه)
             </div>
           </div>
         </>
@@ -508,6 +547,142 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
           <Crown className="w-3.5 h-3.5 text-amber-300 shrink-0" />
           <span className="text-amber-300 font-semibold shrink-0">{ui.subtitle.speaker}:</span>
           <span className="truncate">{ui.subtitle.text}</span>
+        </div>
+      )}
+
+      {/* ── BOTTOM-LEFT: LIVE CITIZEN / BUILDING INSPECTOR CARD ── */}
+      {ui?.phase === 'playing' && !ui.hideHud && !ui.chatOpen && ui.inspected && (
+        <div
+          role="region"
+          aria-label="بازرسی زنده"
+          className="fixed bottom-[68px] left-3 right-3 sm:right-auto sm:bottom-3.5 sm:left-3.5 z-20 sm:w-[264px] rounded-2xl p-3 text-amber-50 animate-inspect-in
+            bg-[#120c06]/84 backdrop-blur-md border border-amber-300/35 shadow-[0_8px_28px_rgba(0,0,0,0.55)]"
+          style={{
+            marginBottom: 'env(safe-area-inset-bottom, 0px)',
+            marginLeft: 'env(safe-area-inset-left, 0px)',
+          }}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              {ui.inspected.kind === 'unit' ? (
+                ui.inspected.isKing ? (
+                  <Crown className="w-4 h-4 text-amber-300 shrink-0" />
+                ) : (
+                  <User className="w-4 h-4 text-sky-300 shrink-0" />
+                )
+              ) : ui.inspected.burning ? (
+                <Flame className="w-4 h-4 text-orange-400 shrink-0 animate-pulse" />
+              ) : (
+                <Castle className="w-4 h-4 text-amber-300 shrink-0" />
+              )}
+              <span className="font-bold text-[12px] truncate text-amber-100">{ui.inspected.name}</span>
+            </div>
+            <button
+              type="button"
+              aria-label="بستن بازرسی"
+              onClick={() => c?.clearInspect()}
+              className="p-0.5 rounded-md text-stone-400 hover:text-amber-100 hover:bg-white/10 cursor-pointer transition"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <p className={`text-[10.5px] mt-1 leading-relaxed truncate ${
+            ui.inspected.kind === 'building' && ui.inspected.burning ? 'text-orange-300 font-semibold' : 'text-stone-300'
+          }`}>
+            {ui.inspected.kind === 'unit' ? ui.inspected.activity : ui.inspected.status}
+          </p>
+
+          {/* HP progress bar */}
+          <div className="mt-2">
+            <div className="flex items-center justify-between text-[9.5px] text-stone-400 tabular-nums mb-0.5">
+              <span>سلامت</span>
+              <span>{ui.inspected.hp} / {ui.inspected.maxHp}</span>
+            </div>
+            <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${
+                  ui.inspected.hp / ui.inspected.maxHp > 0.6
+                    ? 'bg-emerald-400'
+                    : ui.inspected.hp / ui.inspected.maxHp > 0.3
+                      ? 'bg-amber-400'
+                      : 'bg-rose-400'
+                }`}
+                style={{ width: `${Math.max(4, Math.min(100, (ui.inspected.hp / ui.inspected.maxHp) * 100))}%` }}
+              />
+            </div>
+          </div>
+
+          {ui.inspected.kind === 'unit' ? (
+            <>
+              {(ui.inspected.cargo || ui.inspected.workplace) && (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px]">
+                  {ui.inspected.cargo && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400/18 border border-amber-300/35 text-amber-200">
+                      <Package className="w-3 h-3" />
+                      <span>{ui.inspected.cargo}</span>
+                    </span>
+                  )}
+                  {ui.inspected.workplace && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/8 border border-white/12 text-stone-300 truncate max-w-full">
+                      <Castle className="w-3 h-3 text-amber-200/80 shrink-0" />
+                      <span className="truncate">{ui.inspected.workplace}</span>
+                    </span>
+                  )}
+                </div>
+              )}
+              <div className="mt-2.5 flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => c?.toggleFollowInspected()}
+                  className={`flex-1 py-1 px-2 rounded-lg border text-[10.5px] cursor-pointer transition inline-flex items-center justify-center gap-1 ${
+                    ui.inspected.following
+                      ? 'bg-amber-400/25 border-amber-300/60 text-amber-100 font-bold'
+                      : 'bg-white/6 hover:bg-white/14 border-white/12 text-stone-200'
+                  }`}
+                >
+                  <Crosshair className="w-3 h-3" />
+                  <span>{ui.inspected.following ? 'در حال دنبال' : 'دنبال کردن (F)'}</span>
+                </button>
+                {ui.inspected.isKing && (
+                  <button
+                    type="button"
+                    onClick={() => { setMenuOpen(false); c?.setChatOpen(true); }}
+                    className="py-1 px-2.5 rounded-lg border border-amber-300/50 bg-amber-500/22 hover:bg-amber-500/32 text-amber-100 text-[10.5px] font-semibold cursor-pointer transition inline-flex items-center gap-1"
+                  >
+                    <Crown className="w-3 h-3 text-amber-300" />
+                    <span>گفتگو</span>
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="mt-2 space-y-1.5 text-[10px]">
+              {ui.inspected.workersMax > 0 && (
+                <div className="flex items-center justify-between text-stone-300 tabular-nums">
+                  <span className="inline-flex items-center gap-1 text-stone-400">
+                    <Users className="w-3 h-3 text-sky-300" />
+                    <span>کارکنان</span>
+                  </span>
+                  <span>{ui.inspected.workers} / {ui.inspected.workersMax}</span>
+                </div>
+              )}
+              {ui.inspected.prodPct !== null && (
+                <div>
+                  <div className="flex items-center justify-between text-[9.5px] text-stone-400 tabular-nums mb-0.5">
+                    <span>چرخه تولید</span>
+                    <span>{ui.inspected.prodPct}٪</span>
+                  </div>
+                  <div className="h-1 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-amber-300/90 transition-all duration-300"
+                      style={{ width: `${ui.inspected.prodPct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 

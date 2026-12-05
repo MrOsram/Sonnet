@@ -34,7 +34,9 @@ export const DEFAULT_SETTINGS: Settings = {
   showTips: false,
   showFloats: true,
   showBubbles: true,
-  autoOrbit: true,
+  autoOrbit: typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    : true,
   aiEnabled: true,
   aiModel: DEFAULT_COARENA_MODEL,
   aiKey: DEFAULT_COARENA_KEY,
@@ -112,11 +114,17 @@ export function pack(sim: Sim): string {
 }
 
 export function unpack(text: string): Sim {
+  if (typeof text !== 'string' || text.length === 0) throw new Error('فایل ذخیره خالی است');
+  if (text.length > 12 * 1024 * 1024) throw new Error('حجم فایل ذخیره بیش از حد مجاز است');
   let env: any;
   try { env = JSON.parse(text); } catch { throw new Error('فایل ذخیره خراب است'); }
-  if (env.app !== 'lalamoz-crusader' || typeof env.data !== 'string') throw new Error('فرمت ذخیره ناشناخته است');
+  if (!env || typeof env !== 'object' || env.app !== 'lalamoz-crusader' || typeof env.data !== 'string') {
+    throw new Error('فرمت ذخیره ناشناخته است');
+  }
   if (checksum(env.data) !== env.sum) throw new Error('جمع کنترلی ذخیره نادرست است (فایل آسیب دیده)');
-  return Sim.fromJSON(migrate(JSON.parse(env.data)));
+  let parsed: any;
+  try { parsed = JSON.parse(env.data); } catch { throw new Error('داده‌های ذخیره آسیب دیده‌اند'); }
+  return Sim.fromJSON(migrate(parsed));
 }
 
 export async function saveSlot(id: string, sim: Sim, name?: string) {

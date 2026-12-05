@@ -3,19 +3,52 @@ import type { ExecutedAction, KingdomSnapshot } from './ai';
 import { Sfx } from './audio';
 import { KingBrain } from './brain';
 import type { ApiMode, ChatMessage, CitizenLine, KingMood, PendingVeto, SuggestedPrompt } from './brain';
+import { BUILDINGS, RES_INFO, UNITS } from './data';
 import { AssetLib } from './render/assets';
 import { Engine, QUALITY } from './render/engine';
 import {
   clearBrainState,
+  downloadSave,
   loadBrainState,
   loadSettings,
   loadSlot,
   saveBrainState,
   saveSlot,
   storeSettings,
+  unpack,
 } from './save';
 import type { Settings, TodMode } from './save';
 import { Sim } from './sim';
+
+export interface InspectedUnit {
+  kind: 'unit';
+  id: number;
+  name: string;
+  isKing: boolean;
+  activity: string;
+  workplace: string | null;
+  cargo: string | null;
+  hp: number;
+  maxHp: number;
+  kills: number;
+  following: boolean;
+}
+
+export interface InspectedBuilding {
+  kind: 'building';
+  id: number;
+  name: string;
+  status: string;
+  hp: number;
+  maxHp: number;
+  burning: boolean;
+  prog: number;
+  workers: number;
+  workersMax: number;
+  prodPct: number | null;
+}
+
+export type InspectedInfo = InspectedUnit | InspectedBuilding;
 
 export interface SubtitleItem {
   id: number;
@@ -54,6 +87,7 @@ export interface UIState {
   sessionDecrees: number;
   suggestedPrompts: SuggestedPrompt[];
   subtitle: SubtitleItem | null;
+  inspected: InspectedInfo | null;
   toast: { text: string; kind: 'ok' | 'err' | 'info' } | null;
   bootError: string | null;
   contextLost: boolean;
@@ -86,8 +120,13 @@ export class Controller {
   private fpsAcc = 0;
   private fpsN = 0;
   private keys = new Set<string>();
-  private dragging: null | { mode: 'pan' | 'rot'; x: number; y: number } = null;
+  private dragging: null | { mode: 'pan' | 'rot'; x: number; y: number; sx: number; sy: number; moved: boolean } = null;
   private touches = new Map<number, { x: number; y: number }>();
+  private touchTap: { id: number; sx: number; sy: number; moved: boolean } | null = null;
+  private inspectedUnitId: number | null = null;
+  private inspectedBldId: number | null = null;
+  private followUnitId: number | null = null;
+  private prevVol = 0.45;
   private pinchDist = 0;
   private pinchAng = 0;
   private userOrbitPauseT = 0;
@@ -174,6 +213,14 @@ export class Controller {
       };
       document.addEventListener('visibilitychange', onVis);
       this.cleanups.push(() => document.removeEventListener('visibilitychange', onVis));
+      const onPageHide = () => {
+        if (this.phase === 'playing' && this.sim && this.settings.autosave) {
+          saveSlot('auto', this.sim, 'قلمرو خورشید').catch(() => {});
+          saveBrainState(this.sim.map.seed, this.brain.toJSON());
+        }
+      };
+      window.addEventListener('pagehide', onPageHide);
+      this.cleanups.push(() => window.removeEventListener('pagehide', onPageHide));
 
       this.engine.resize(this.host.clientWidth || window.innerWidth, this.host.clientHeight || window.innerHeight);
       this.engine.showFloats = this.settings.showFloats;
@@ -234,8 +281,13 @@ export class Controller {
         this.audio.play(e.kind === 'festival' ? 'horn' : 'build', 0.45);
       } else if (e.type === 'horn') {
         this.audio.play('horn', 0.55);
+      } else if (e.type === 'float' && e.text === 'آتش مهار شد') {
+        this.audio.play('splash', 0.6);
+      } else if (e.type === 'fire') {
+        this.audio.play('fire', 0.42);
       }
     });
+    this.clearInspect(false);
   }
 
   /** Start a brand-new single centered living kingdom. */
@@ -281,12 +333,182 @@ export class Controller {
     if (!this.sim || !this.engine) return;
     const king = [...this.sim.U.values()].find((u) => u.team === 0 && u.type === 'king' && u.mode !== 'dead');
     if (king) {
+      this.inspectedUnitId = king.id;
+      this.inspectedBldId = null;
+      this.followUnitId = king.id;
+      this.syncInspectSelection();
       this.engine.setView(king.x, king.z);
       this.engine.tdist = 16;
       this.userOrbitPauseT = 6;
+      this.pushUI();
     } else {
       this.focusCenter(true);
     }
+  }
+
+  clearInspect(push = true) {
+    this.inspectedUnitId = null;
+    this.inspectedBldId = null;
+    this.followUnitId = null;
+    this.syncInspectSelection();
+    if (push) this.pushUI();
+  }
+
+  toggleFollowInspected() {
+    if (!this.inspectedUnitId || !this.sim) return;
+    const u = this.sim.U.get(this.inspectedUnitId);
+    if (!u || u.mode === 'dead') { this.clearInspect(); return; }
+    this.followUnitId = this.followUnitId === u.id ? null : u.id;
+    if (this.followUnitId) {
+      this.engine.setView(u.x, u.z);
+      this.engine.tdist = Math.min(this.engine.tdist, 17);
+      this.userOrbitPauseT = 8;
+    }
+    this.pushUI();
+  }
+
+  toggleMute() {
+    if (this.settings.volume > 0) {
+      this.prevVol = this.settings.volume;
+      this.setSettings({ volume: 0 });
+      this.notify('صدا بی‌صدا شد', 'info');
+    } else {
+      this.setSettings({ volume: Math.max(0.25, this.prevVol || 0.45) });
+      this.notify('صدا فعال شد', 'info');
+    }
+  }
+
+  private syncInspectSelection() {
+    if (!this.engine) return;
+    this.engine.selected.clear();
+    if (this.inspectedUnitId !== null) this.engine.selected.add(this.inspectedUnitId);
+    this.engine.selBuilding = this.inspectedBldId ?? 0;
+  }
+
+  private pickAt(cx: number, cy: number) {
+    if (!this.sim || !this.engine || this.chatOpen) return;
+    const u = this.engine.unitAt(cx, cy, (cand) => cand.mode !== 'dead', 26);
+    if (u) {
+      this.inspectedUnitId = u.id;
+      this.inspectedBldId = null;
+      if (this.followUnitId !== u.id) this.followUnitId = null;
+      this.syncInspectSelection();
+      this.audio.play('select', 0.45);
+      this.pushUI();
+      return;
+    }
+    const b = this.engine.buildingAt(cx, cy);
+    if (b) {
+      this.inspectedUnitId = null;
+      this.followUnitId = null;
+      this.inspectedBldId = b.id;
+      this.syncInspectSelection();
+      this.audio.play('select', 0.38);
+      this.pushUI();
+      return;
+    }
+    if (this.inspectedUnitId !== null || this.inspectedBldId !== null) {
+      this.clearInspect();
+    }
+  }
+
+  private buildInspected(): InspectedInfo | null {
+    if (!this.sim) return null;
+    if (this.inspectedUnitId !== null) {
+      const u = this.sim.U.get(this.inspectedUnitId);
+      if (!u || u.mode === 'dead') {
+        this.inspectedUnitId = null;
+        this.followUnitId = null;
+        this.syncInspectSelection();
+        return null;
+      }
+      const def = UNITS[u.type];
+      const isMil = def ? def.role !== 'civil' : false;
+      const home = u.home ? this.sim.B.get(u.home) : null;
+      let cargoName: string | null = null;
+      if (u.cargo) {
+        const parts: string[] = [];
+        for (const [k, v] of Object.entries(u.cargo)) {
+          if (typeof v === 'number' && v > 0) {
+            const rn = RES_INFO[k as keyof typeof RES_INFO]?.name ?? k;
+            parts.push(v > 1 ? `${rn} ×${Math.round(v)}` : rn);
+          }
+        }
+        if (parts.length) cargoName = parts.join('، ');
+      }
+      const socialPartner = u.socialU ? this.sim.U.get(u.socialU) : null;
+      let activity = 'در حال استراحت';
+      if (u.mode === 'extinguish') activity = 'در حال مهار آتش‌سوزی';
+      else if (u.mode === 'flee') activity = 'در حال پناه‌گیری';
+      else if (u.mode === 'attack') activity = 'در حال نبرد و دفاع';
+      else if (u.mode === 'build') activity = 'در حال ساخت‌وساز';
+      else if (u.mode === 'carry') activity = cargoName ? `در حال حمل ${cargoName}` : 'در حال انتقال بار';
+      else if (u.mode === 'work') activity = home ? `مشغول کار در ${BUILDINGS[home.type]?.name ?? ''}` : 'در حال کار';
+      else if (u.mode === 'move') activity = u.type === 'king' ? 'در حال بازدید از قلمرو' : u.home ? 'در راه محل کار' : isMil ? 'در حال گشت‌زنی و نگهبانی' : 'در حال حرکت';
+      else if (u.mode === 'wander') activity = u.type === 'king' ? 'در حال گشت‌زنی در قلمرو' : isMil ? 'در حال گشت‌زنی و همراهی' : 'در حال قدم‌زدن';
+      else if (u.socialT > 0 && socialPartner?.type === 'king') activity = 'ادای احترام به پادشاه';
+      else if (u.socialT > 0) activity = u.type === 'king' ? 'در حال گفتگو با مردم' : 'در حال گفتگو با همشهری';
+      else if (u.type === 'king') activity = 'در حال نظارت بر قلمرو';
+      else if (isMil) activity = 'آماده‌باش نگهبانی';
+      else if (home) activity = 'استراحت کوتاه بین کار';
+
+      const roleName = u.type === 'king'
+        ? 'پادشاه قلمرو خورشید'
+        : home && u.type === 'peasant'
+          ? `پیشه‌ور • ${BUILDINGS[home.type]?.name ?? 'شهروند'}`
+          : def?.name ?? 'شهروند';
+      return {
+        kind: 'unit',
+        id: u.id,
+        name: roleName,
+        isKing: u.type === 'king',
+        activity,
+        workplace: home ? (BUILDINGS[home.type]?.name ?? null) : null,
+        cargo: cargoName,
+        hp: Math.max(0, Math.ceil(u.hp)),
+        maxHp: Math.max(1, Math.ceil(u.maxHp)),
+        kills: u.kills || 0,
+        following: this.followUnitId === u.id,
+      };
+    }
+    if (this.inspectedBldId !== null) {
+      const b = this.sim.B.get(this.inspectedBldId);
+      if (!b) {
+        this.inspectedBldId = null;
+        this.syncInspectSelection();
+        return null;
+      }
+      const def = BUILDINGS[b.type];
+      const wMax = def?.workers ?? 0;
+      const prodT = def?.recipe?.time ?? 0;
+      const status = b.burn > 1
+        ? 'در حال آتش‌سوزی!'
+        : b.prog < 1
+          ? `در حال ساخت (${Math.round(b.prog * 100)}٪)`
+          : b.shut
+            ? 'موقتاً متوقف'
+            : wMax > 0 && b.workers.length === 0
+              ? 'در انتظار تخصیص کارگر'
+              : prodT > 0 && b.present > 0
+                ? 'در حال تولید فعال'
+                : wMax > 0
+                  ? 'فعال و آماده'
+                  : 'سالم و برپا';
+      return {
+        kind: 'building',
+        id: b.id,
+        name: def?.name ?? b.type,
+        status,
+        hp: Math.max(0, Math.ceil(b.hp)),
+        maxHp: Math.max(1, Math.ceil(b.maxHp)),
+        burning: b.burn > 1,
+        prog: b.prog,
+        workers: b.workers.length,
+        workersMax: wMax,
+        prodPct: b.prog >= 1 && prodT > 0 ? Math.max(0, Math.min(100, Math.round((b.cyc / prodT) * 100))) : null,
+      };
+    }
+    return null;
   }
 
   focusPoint(x: number, z: number, zoom = 20) {
@@ -437,6 +659,38 @@ export class Controller {
     }
   }
 
+  exportSave() {
+    if (!this.sim) return;
+    try {
+      downloadSave(this.sim);
+      this.notify('فایل پشتیبان قلمرو دانلود شد', 'ok');
+    } catch {
+      this.notify('خطا در تهیه خروجی ذخیره', 'err');
+    }
+  }
+
+  async importSave(fileText: string) {
+    try {
+      const loaded = unpack(fileText);
+      if (!loaded.teams.length || !loaded.teams[0].alive) {
+        throw new Error('قلمرو معتبری در این فایل ذخیره یافت نشد');
+      }
+      this.paused = false;
+      this.chatOpen = false;
+      this.savedCam = null;
+      this.pendingFocusOnResume = null;
+      this.attachSim(loaded, false);
+      const savedBrain = loadBrainState(loaded.map.seed);
+      if (savedBrain) this.brain.fromJSON(savedBrain);
+      await saveSlot('auto', loaded, 'قلمرو خورشید').catch(() => {});
+      this.notify('ذخیره قلمرو با موفقیت بازیابی شد', 'ok');
+      this.pushUI();
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : 'فایل ذخیره نامعتبر است';
+      this.notify(msg, 'err');
+    }
+  }
+
   /** Sole player interaction: negotiate, propose, order, and persuade the AI King! */
   async sendChat(text: string) {
     const clean = text.trim();
@@ -576,9 +830,9 @@ export class Controller {
     on(el, 'mousedown', (e: MouseEvent) => {
       this.audio.init();
       if (e.button === 2) {
-        this.dragging = { mode: 'rot', x: e.clientX, y: e.clientY };
+        this.dragging = { mode: 'rot', x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, moved: false };
       } else if (e.button === 0 || e.button === 1) {
-        this.dragging = { mode: 'pan', x: e.clientX, y: e.clientY };
+        this.dragging = { mode: 'pan', x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, moved: false };
       }
       this.userOrbitPauseT = 12;
     });
@@ -587,18 +841,28 @@ export class Controller {
       if (!this.dragging) return;
       const dx = e.clientX - this.dragging.x;
       const dy = e.clientY - this.dragging.y;
+      if (!this.dragging.moved && Math.hypot(e.clientX - this.dragging.sx, e.clientY - this.dragging.sy) > 6) {
+        this.dragging.moved = true;
+      }
       this.dragging.x = e.clientX;
       this.dragging.y = e.clientY;
       if (this.dragging.mode === 'rot') {
         this.engine.rotate(-dx * 0.0065);
         this.engine.tilt(dy * 0.0045);
       } else {
+        if (this.dragging.moved) this.followUnitId = null;
         this.engine.panScreen(dx, dy);
       }
       this.userOrbitPauseT = 12;
     });
 
-    on(window, 'mouseup', () => { this.dragging = null; });
+    on(window, 'mouseup', (e: MouseEvent) => {
+      const d = this.dragging;
+      this.dragging = null;
+      if (d && d.mode === 'pan' && !d.moved && e.button === 0 && e.target === el) {
+        this.pickAt(e.clientX, e.clientY);
+      }
+    });
 
     on(el, 'wheel', (e: WheelEvent) => {
       e.preventDefault();
@@ -616,6 +880,7 @@ export class Controller {
       if (this.chatOpen) return;
       const hit = this.engine.groundAt(e.clientX, e.clientY);
       if (hit) {
+        this.followUnitId = null;
         this.engine.setView(hit.x, hit.z);
         this.engine.tdist = Math.min(this.engine.tdist, 20);
         this.userOrbitPauseT = 10;
@@ -627,6 +892,12 @@ export class Controller {
       this.audio.init();
       for (const tc of Array.from(e.changedTouches)) {
         this.touches.set(tc.identifier, { x: tc.clientX, y: tc.clientY });
+      }
+      if (this.touches.size === 1 && e.changedTouches.length === 1) {
+        const tc = e.changedTouches[0];
+        this.touchTap = { id: tc.identifier, sx: tc.clientX, sy: tc.clientY, moved: false };
+      } else {
+        this.touchTap = null;
       }
       if (this.touches.size === 2) {
         const [a, b] = [...this.touches.values()];
@@ -641,12 +912,19 @@ export class Controller {
       e.preventDefault();
       if (this.touches.size === 1 && e.changedTouches.length === 1) {
         const tc = e.changedTouches[0];
+        if (this.touchTap && tc.identifier === this.touchTap.id && !this.touchTap.moved) {
+          if (Math.hypot(tc.clientX - this.touchTap.sx, tc.clientY - this.touchTap.sy) > 8) {
+            this.touchTap.moved = true;
+          }
+        }
         const prev = this.touches.get(tc.identifier);
         if (prev) {
+          if (this.touchTap?.moved) this.followUnitId = null;
           this.engine.panScreen(tc.clientX - prev.x, tc.clientY - prev.y);
           prev.x = tc.clientX; prev.y = tc.clientY;
         }
       } else if (this.touches.size >= 2) {
+        this.touchTap = null;
         for (const tc of Array.from(e.changedTouches)) {
           const p = this.touches.get(tc.identifier);
           if (p) { p.x = tc.clientX; p.y = tc.clientY; }
@@ -668,8 +946,16 @@ export class Controller {
     }, { passive: false });
 
     const endTouch = (e: TouchEvent) => {
-      for (const tc of Array.from(e.changedTouches)) this.touches.delete(tc.identifier);
+      const isCancel = e.type === 'touchcancel';
+      for (const tc of Array.from(e.changedTouches)) {
+        this.touches.delete(tc.identifier);
+        if (!isCancel && this.touchTap && tc.identifier === this.touchTap.id && !this.touchTap.moved && this.touches.size === 0) {
+          this.pickAt(tc.clientX, tc.clientY);
+          this.touchTap = null;
+        }
+      }
       if (this.touches.size < 2) this.pinchDist = 0;
+      if (this.touches.size === 0) this.touchTap = null;
     };
     on(el, 'touchend', endTouch);
     on(el, 'touchcancel', endTouch);
@@ -678,6 +964,7 @@ export class Controller {
     on(window, 'keydown', (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (this.chatOpen) { this.setChatOpen(false); return; }
+        if (this.inspectedUnitId !== null || this.inspectedBldId !== null) { this.clearInspect(); return; }
         if (this.hideHud) { this.hideHud = false; this.pushUI(); return; }
       }
       if (this.isTypingInInput(e) || this.chatOpen || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -687,7 +974,9 @@ export class Controller {
       this.keys.add(code);
       if (code === 'Space' && !onInteractive) { e.preventDefault(); this.togglePause(); }
       else if (code === 'KeyH') { this.toggleHud(); }
-      else if (code === 'KeyC' || code === 'Home') { this.focusCenter(true); }
+      else if (code === 'KeyM') { this.toggleMute(); }
+      else if (code === 'KeyF') { this.toggleFollowInspected(); }
+      else if (code === 'KeyC' || code === 'Home') { this.followUnitId = null; this.focusCenter(true); }
       else if (code === 'KeyK') { this.focusKing(); }
       else if (code === 'KeyO') { this.toggleAutoOrbit(); }
       else if (code === 'KeyT' || (code === 'Enter' && !onInteractive)) { e.preventDefault(); this.setChatOpen(true); }
@@ -715,6 +1004,7 @@ export class Controller {
         this.fps = Math.round(this.fpsAcc / this.fpsN);
         this.fpsAcc = 0;
         this.fpsN = 0;
+        if (!document.hidden) this.engine.adaptDpr(this.fps);
       }
     }
 
@@ -726,11 +1016,22 @@ export class Controller {
       if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) fz -= 1;
       if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) fz += 1;
       if (fx || fz) {
+        this.followUnitId = null;
         this.engine.panKeys(fx, fz, dt);
         this.userOrbitPauseT = 10;
       }
       if (this.keys.has('KeyQ')) { this.engine.rotate(-dt * 1.15); this.userOrbitPauseT = 10; }
       if (this.keys.has('KeyE')) { this.engine.rotate(dt * 1.15); this.userOrbitPauseT = 10; }
+    }
+
+    // Follow-unit camera tracking (automatically keeps the King or selected citizen centered!)
+    if (!this.chatOpen && this.followUnitId !== null && this.sim) {
+      const fu = this.sim.U.get(this.followUnitId);
+      if (fu && fu.mode !== 'dead') {
+        this.engine.setView(fu.x, fu.z);
+      } else {
+        this.followUnitId = null;
+      }
     }
 
     // Graceful cinema auto-orbit (whisper-slow breathing drift around King during Royal Audience!)
@@ -796,6 +1097,15 @@ export class Controller {
 
     this.engine.frame(dt);
 
+    // Continuously adapt procedural desert soundscape to time-of-day, hearths & dialogue ducking
+    if (this.sim) {
+      let hasFire = false;
+      for (const b of this.sim.B.values()) {
+        if (b.prog >= 1 && (b.type === 'campfire' || b.burn > 1 || b.pitchFire > 0)) { hasFire = true; break; }
+      }
+      this.audio.setAmbience(this.engine.lastDayLevel, hasFire, simPaused);
+    }
+
     this.uiT += dt;
     if (this.uiT >= 0.45) {
       this.uiT = 0;
@@ -834,6 +1144,7 @@ export class Controller {
       sessionDecrees: this.sessionDecrees,
       suggestedPrompts: snap ? this.brain.getSuggestedPrompts(snap) : [],
       subtitle: this.subtitle,
+      inspected: this.buildInspected(),
       toast: this.toast,
       bootError: this.bootError,
       contextLost: this.contextLost,

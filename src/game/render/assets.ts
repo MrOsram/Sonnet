@@ -40,7 +40,37 @@ export const UNIT_BODIES = [
 
 const METAL_RE = /iron|steel|metal|blade|sword|chain|brass|gold|bell|scale|anvil|hinge|portcullis|pot|cauldron|oil/i;
 const FOLIAGE_RE = /leaf|leaves|frond|bush|hedge|foliage|canopy|crown|grass|hops|vine|bloom|flower/i;
+const WIND_SWAY_RE = /^(?:Frond|OakLeaf|GardenLeaf|ScrubLeaf|HopLeaf|Wheat|Bloom\d*|PharmaLeaf\d*)$/i;
+const WARM_GLOW_RE = /lamp|coal|ember|flame|hearth|torch|lantern|oven/i;
 const ROOF_WARM_RE = /castle|stone|plaster|thatch|wheat|keep|deck/i;
+
+/** Gentle GPU wind sway for palm fronds, olive/oak leaves, bushes, flowers, wheat & hops. */
+function injectFoliageWind(mat: THREE.MeshStandardMaterial, uWindTime: { value: number }, amp: number, isTall: boolean) {
+  const hMin = isTall ? 0.35 : 0.05;
+  const hMax = isTall ? 2.15 : 0.65;
+  const key = `wind_v1_${isTall ? 't' : 's'}_${amp.toFixed(3)}`;
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uWindTime = uWindTime;
+    sh.vertexShader = 'uniform float uWindTime;\n' + sh.vertexShader;
+    sh.vertexShader = sh.vertexShader.replace(
+      '#include <begin_vertex>',
+      `#include <begin_vertex>
+      float wMask = smoothstep(${hMin.toFixed(2)}, ${hMax.toFixed(2)}, position.y);
+      float wPhase = position.x * 1.9 + position.z * 2.3;
+      #ifdef USE_INSTANCING
+        wPhase += instanceMatrix[3].x * 0.41 + instanceMatrix[3].z * 0.37;
+      #endif
+      float wMain = sin(uWindTime * 1.45 + wPhase);
+      float wGust = sin(uWindTime * 0.62 + wPhase * 0.35) * 0.55 + 0.55;
+      float wFlutter = sin(uWindTime * 3.8 + position.y * 4.5 + wPhase * 1.7) * 0.22;
+      float wAmt = ${(amp).toFixed(4)} * wMask * (wMain * wGust + wFlutter);
+      transformed.x += wAmt;
+      transformed.z += wAmt * 0.62;
+      transformed.y -= abs(wAmt) * 0.14;`,
+    );
+  };
+  mat.customProgramCacheKey = () => key;
+}
 
 const MAXQ = 65535;
 const UV_SCALE = 4096;
@@ -143,6 +173,8 @@ async function fetchGunzip(url: string): Promise<ArrayBuffer> {
 export class AssetLib {
   models = new Map<string, ModelEntry>();
   materials = new Map<string, THREE.Material>();
+  nightEmissiveMats: { mat: THREE.MeshStandardMaterial; base: number }[] = [];
+  uWindTime = { value: 0 };
   unitGeo = new Map<string, THREE.BufferGeometry>();
   terrainTex: THREE.Texture[] = [];
   terrainNrm: Record<'sand' | 'grass' | 'rock' | 'cliff', THREE.Texture> = {} as any;
@@ -272,6 +304,7 @@ export class AssetLib {
     for (const t of texSet) t.dispose();
     this.models.clear();
     this.materials.clear();
+    this.nightEmissiveMats.length = 0;
     this.unitGeo.clear();
     this.terrainTex.length = 0;
   }
@@ -441,8 +474,10 @@ function unpackLcm4(
     if (spec.e) {
       m.color.setRGB(0.15, 0.05, 0.0);
       m.emissive.setRGB(spec.e[0], spec.e[1], spec.e[2]);
-      m.emissiveIntensity = Math.min(2.8, Math.max(1.1, (spec.es ?? 2.2) / 2.2));
+      const baseEm = Math.min(2.8, Math.max(1.1, (spec.es ?? 2.2) / 2.2));
+      m.emissiveIntensity = baseEm;
       m.roughness = 0.6;
+      if (WARM_GLOW_RE.test(spec.n)) lib.nightEmissiveMats.push({ mat: m, base: baseEm });
     } else {
       const sp = spec.s ?? 4;
       if (spec.rgb) {
@@ -456,6 +491,11 @@ function unpackLcm4(
         m.normalMap = loadTex(`textures/buildings/${spec.m}.webp`, false, sp, false);
         const ns = isFoliage ? 0.65 : ROOF_WARM_RE.test(spec.n) ? 1.15 : 0.95;
         m.normalScale.set(ns, ns);
+      }
+      if (WIND_SWAY_RE.test(spec.n)) {
+        const isTall = /^(?:Frond|OakLeaf)$/i.test(spec.n);
+        const amp = /^Frond$/i.test(spec.n) ? 0.068 : /^Wheat$/i.test(spec.n) ? 0.046 : isTall ? 0.048 : 0.026;
+        injectFoliageWind(m, lib.uWindTime, amp, isTall);
       }
     }
     m.name = spec.n;

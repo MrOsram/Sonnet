@@ -134,3 +134,20 @@
 .animate-audience-in {
   animation: audienceIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
+
+@keyframes inspectIn {
+  0% { opacity: 0; transform: translateY(8px) scale(0.98); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+.animate-inspect-in {
+  animation: inspectIn 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-rotate-phone,
+  .pulse-gold,
+  .animate-audience-in,
+  .animate-inspect-in {
+    animation: none !important;
+  }
+}
