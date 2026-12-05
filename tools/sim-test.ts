@@ -465,4 +465,78 @@ console.log(`✓ siege & keep destruction OK (${Object.keys(BUILDINGS).length} b
   assert(dmgHovel.hp === dmgHovel.maxHp, `10d solo auto-repair should restore damaged hovel (hp=${dmgHovel.hp}/${dmgHovel.maxHp})`);
 
   console.log(`✓ Suite 10: Arson <38% HP, priceMult backfill, oasis sapling reuse (${regrown.length} trees) & solo auto-repair ALL OK`);
+
+  // 11. Human rendering & behavior upgrades: King/guard continuous patrol (no freeze after 1st stroll!),
+  //     admissible road-aware A* pathing, bucket-brigade firefighting, hit-flash decay & unique knight body!
+  assert(UNITS.knight.body === 'swordsman' && UNITS.king.body === 'lord', '11a knight must use swordsman body so King silhouette is unique');
+
+  const hSim = Sim.create({ seed: 6060, size: 76, enemies: 0, diff: 1 });
+  hSim.hooks.push(autoKingdomHook);
+  const hKing = [...hSim.U.values()].find((u) => u.type === 'king' && u.team === 0)!;
+  let kingMoves = 0, kingWasMoving = false;
+  let sawGuardReturnIdle = false;
+  const hGuard = [...hSim.U.values()].find((u) => u.type === 'spearman' && u.team === 0)!;
+  let guardMoved = false;
+  for (let i = 0; i < 650; i++) {
+    hSim.step(0.1);
+    const movingNow = hKing.mode === 'move' && hKing.pi < hKing.path.length;
+    if (movingNow && !kingWasMoving) kingMoves++;
+    kingWasMoving = movingNow;
+    if (hGuard.mode === 'move') guardMoved = true;
+    else if (guardMoved && hGuard.mode === 'idle') sawGuardReturnIdle = true;
+  }
+  assert(kingMoves >= 2, `11b King must stroll repeatedly instead of freezing after first walk (moves=${kingMoves})`);
+  assert(sawGuardReturnIdle, '11b Patrolling guard must reset mode back to idle upon arrival');
+
+  // (11c) Road-aware pathfinding stays admissible (min cost >= 1.0) and strictly favors roads over empty sand
+  const cf11 = hSim.costFn(0, false);
+  let roadIdx = -1, sandIdx = -1;
+  for (let i = 0; i < hSim.N * hSim.N; i++) {
+    if (hSim.tb[i] || hSim.occ[i]) continue;
+    if (roadIdx < 0 && hSim.map.road[i] > 70) roadIdx = i;
+    if (sandIdx < 0 && hSim.map.road[i] === 0 && hSim.map.t[i] === T.Sand) sandIdx = i;
+  }
+  assert(roadIdx >= 0 && sandIdx >= 0, '11c map should contain both road and open sand tiles');
+  assert(cf11(roadIdx) >= 1.0 && cf11(roadIdx) < cf11(sandIdx), `11c road cost (${cf11(roadIdx)}) must be >=1.0 and < sand (${cf11(sandIdx)})`);
+
+  // (11d) Bucket-brigade firefighting: idle citizens / well keepers rush to extinguish active arson flames!
+  const fSim = Sim.create({ seed: 6061, size: 76, enemies: 0, diff: 1 });
+  const burnBld = [...fSim.B.values()].find((b) => b.team === 0 && b.type === 'hovel')!;
+  const bc = fSim.center(burnBld);
+  const ff = fSim.spawnUnit('peasant', 0, bc.x + 1.4, bc.z + 1.4);
+  ff.scan = 0;
+  burnBld.burn = 18;
+  burnBld.hp = burnBld.maxHp;
+  let sawExtinguish = false, sawSplashState = false;
+  for (let i = 0; i < 85; i++) {
+    fSim.step(0.1);
+    for (const u of fSim.U.values()) {
+      if (u.team === 0 && u.mode === 'extinguish') sawExtinguish = true;
+      if (u.team === 0 && u.st === 9) sawSplashState = true;
+    }
+    if (burnBld.burn <= 1) break;
+  }
+  assert(sawExtinguish && sawSplashState, `11d bucket brigade must rush to fight fire & animate splash (ext=${sawExtinguish}, st9=${sawSplashState})`);
+  assert(burnBld.burn <= 1, `11d bucket brigade should extinguish 18s fire in <=8.5s (burn=${burnBld.burn.toFixed(2)})`);
+
+  // (11e) Hit-flash & social greeting/salute + legacy save defaults
+  fSim.damageUnit(ff, 5, null, -1, 0);
+  assert(ff.hitT > 0.15, '11e damageUnit must trigger hitT flash');
+  for (let i = 0; i < 4; i++) fSim.step(0.1);
+  assert(ff.hitT === 0, `11e hitT flash must decay back to 0 (got ${ff.hitT})`);
+  const legacyUnitSave = fSim.toJSON();
+  delete legacyUnitSave.units[0].lane;
+  delete legacyUnitSave.units[0].hitT;
+  const restored11 = Sim.fromJSON(legacyUnitSave);
+  const ru = [...restored11.U.values()][0];
+  assert(Number.isFinite(ru.lane) && ru.hitT === 0 && ru.socialT === 0, '11e legacy save must backfill lane/hitT/socialT');
+
+  // (11f) Idle citizen greets King when nearby (st === 8)
+  const k11 = [...fSim.U.values()].find((u) => u.type === 'king' && u.team === 0)!;
+  const greeter = fSim.spawnUnit('peasant', 0, k11.x + 1.8, k11.z);
+  greeter.mode = 'idle'; greeter.scan = 0; greeter.wait = 9;
+  fSim.step(0.05);
+  assert(greeter.socialT > 0 && greeter.st === 8, `11f idle citizen near King should salute/wave (socialT=${greeter.socialT}, st=${greeter.st})`);
+
+  console.log(`✓ Suite 11: Unique King/knight, continuous patrol (${kingMoves} King strolls), road A*, bucket-brigade fire, hit-flash & salute ALL OK`);
 })().catch((e) => { console.error(e); process.exit(1); });
