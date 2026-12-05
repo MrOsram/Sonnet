@@ -950,6 +950,28 @@ function buildKingRegalia(): THREE.BufferGeometry[] {
   return parts;
 }
 
+/** Add signature sculpted right-hand tool (aPart=2) for units whose base mesh had empty hands. */
+function buildUnitTool(unitName: string): THREE.BufferGeometry[] {
+  const piv: [number, number, number] = [-0.052, SHOULDER, -0.010];
+  const parts: THREE.BufferGeometry[] = [];
+  if (unitName === 'tunneler') {
+    const shaft = new THREE.CylinderGeometry(0.0055, 0.006, 0.18, 5);
+    shaft.translate(-0.226, 0.455, -0.014);
+    parts.push(tagGeo(shaft, 0x7c5332, 2, piv, 0.0, 0.58, 1.0));
+    const head = new THREE.BoxGeometry(0.013, 0.016, 0.115);
+    head.translate(-0.226, 0.538, -0.014);
+    parts.push(tagGeo(head, 0xa8b4c4, 2, piv, 0.0, 0.86, 1.0));
+  } else if (unitName === 'engineer') {
+    const shaft = new THREE.CylinderGeometry(0.0055, 0.006, 0.16, 5);
+    shaft.translate(-0.226, 0.446, -0.014);
+    parts.push(tagGeo(shaft, 0x855a36, 2, piv, 0.0, 0.58, 1.0));
+    const head = new THREE.BoxGeometry(0.022, 0.024, 0.052);
+    head.translate(-0.226, 0.522, -0.014);
+    parts.push(tagGeo(head, 0x9aa6b5, 2, piv, 0.0, 0.86, 1.0));
+  }
+  return parts;
+}
+
 function unpackGlobalPlanarUnits(
   units: LcmMeta['units'],
   slab: Uint8Array,
@@ -1050,6 +1072,7 @@ function unpackGlobalPlanarUnits(
     const extras: THREE.BufferGeometry[] = [];
     if (OPEN_FACE_UNITS.has(name)) extras.push(...buildFaceAccents(name === 'lord'));
     if (name === 'lord') extras.push(...buildKingRegalia());
+    if (name === 'tunneler' || name === 'engineer') extras.push(...buildUnitTool(name));
 
     const g = extras.length ? mergeSimpleGeos([baseGeo, ...extras]) : baseGeo;
     g.computeBoundingSphere();
@@ -1144,22 +1167,23 @@ function buildHorse(armored: boolean): THREE.BufferGeometry {
   seat.translate(0, 0.44, -0.02);
   parts.push(tagGeo(seat, 0x4f311c, 0, [0, 0, 0], 0.0, 0.60));
 
+  const neckPiv: [number, number, number] = [0, 0.36, 0.19];
   const neck = new THREE.CapsuleGeometry(0.058, 0.19, 4, 8);
   neck.rotateX(-0.82); neck.translate(0, 0.46, 0.25);
-  parts.push(tagGeo(neck, armored ? steel : coat, 0, [0, 0, 0], 0.0, armored ? 0.88 : 0.48));
+  parts.push(tagGeo(neck, armored ? steel : coat, 8, neckPiv, 0.0, armored ? 0.88 : 0.48));
 
   const maneBox = new THREE.BoxGeometry(0.032, 0.19, 0.045);
   maneBox.rotateX(-0.82); maneBox.translate(0, 0.5, 0.21);
-  parts.push(tagGeo(maneBox, mane, 0, [0, 0, 0], 0.0, 0.48));
+  parts.push(tagGeo(maneBox, mane, 8, neckPiv, 0.0, 0.48));
 
   const head = new THREE.CapsuleGeometry(0.046, 0.14, 4, 8);
   head.rotateX(Math.PI / 2 - 0.38); head.translate(0, 0.54, 0.38);
-  parts.push(tagGeo(head, coat, 0, [0, 0, 0], 0.0, 0.48));
+  parts.push(tagGeo(head, coat, 8, neckPiv, 0.0, 0.48));
 
   if (armored) {
     const chanfron = new THREE.BoxGeometry(0.06, 0.035, 0.15);
     chanfron.rotateX(0.38); chanfron.translate(0, 0.57, 0.39);
-    parts.push(tagGeo(chanfron, steel, 0, [0, 0, 0], 0.0, 0.90));
+    parts.push(tagGeo(chanfron, steel, 8, neckPiv, 0.0, 0.90));
     const goldTrim = new THREE.BoxGeometry(0.232, 0.03, 0.45);
     goldTrim.translate(0, 0.22, -0.01);
     parts.push(tagGeo(goldTrim, 0xf2c652, 0, [0, 0, 0], 0.0, 1.0));
@@ -1168,12 +1192,13 @@ function buildHorse(armored: boolean): THREE.BufferGeometry {
   for (const sx of [-0.028, 0.028]) {
     const ear = new THREE.ConeGeometry(0.015, 0.05, 5);
     ear.translate(sx, 0.61, 0.32);
-    parts.push(tagGeo(ear, mane, 0, [0, 0, 0], 0.0, 0.48));
+    parts.push(tagGeo(ear, mane, 8, neckPiv, 0.0, 0.48));
   }
 
+  const tailPiv: [number, number, number] = [0, 0.35, -0.25];
   const tail = new THREE.CapsuleGeometry(0.024, 0.18, 3, 6);
   tail.rotateX(0.42); tail.translate(0, 0.29, -0.34);
-  parts.push(tagGeo(tail, mane, 0, [0, 0, 0], 0.0, 0.48));
+  parts.push(tagGeo(tail, mane, 9, tailPiv, 0.0, 0.48));
 
   const legs: [number, number, number][] = [
     [0.064, 0.22, 5], [-0.064, 0.22, 6],
@@ -1206,75 +1231,277 @@ function buildFallbackBody(): THREE.BufferGeometry {
   return g;
 }
 
-/** Articulated procedural animation & stylized PBR shader for human units, King cape, and horses. */
+/**
+ * Articulated hierarchical two-bone procedural animation & stylized PBR shader for human units,
+ * King's cape, and horses.
+ * States (aAnim.y):
+ *   0=idle, 1=walk/sprint, 2=melee/hammer/chop, 3=death, 4=carry cargo,
+ *   5=mounted/horse gallop, 6=bow/crossbow draw, 7=farm/harvest, 8=chat/greet/salute, 9=firefight splash
+ * Right arm (aPart=2, x<0, side=-1) holds melee weapons/tools & draws bowstrings;
+ * Left arm  (aPart=1, x>0, side=+1) holds shields & bows/crossbows.
+ */
 const ANIM_HEAD = /* glsl */ `
-attribute float aPart; attribute vec3 aPivot; attribute vec4 aAnim; attribute vec3 aMat;
+attribute float aPart; attribute vec3 aPivot; attribute vec4 aAnim; attribute vec3 aMat; attribute vec4 aStyle;
 mat3 rotX(float a){float c=cos(a),s=sin(a);return mat3(1.,0.,0., 0.,c,s, 0.,-s,c);}
 mat3 rotY(float a){float c=cos(a),s=sin(a);return mat3(c,0.,-s, 0.,1.,0., s,0.,c);}
 mat3 rotZ(float a){float c=cos(a),s=sin(a);return mat3(c,s,0., -s,c,0., 0.,0.,1.);}
-mat3 animR; vec3 animPiv; vec3 animBob; mat3 animF; vec3 animFP; vec3 animExtra;
+vec3 animPos; mat3 animNrmM;
 void computeAnim(){
-  float ph=aAnim.x, st=aAnim.y, amp=aAnim.z, fall=aAnim.w;
-  float sw=sin(ph*6.2831853);
-  float w=aMat.z;
-  float a=0.0, low=0.0, yaw=0.0;
-  animR=mat3(1.0); animPiv=aPivot; animBob=vec3(0.0); animF=mat3(1.0); animFP=vec3(0.0,0.06,0.0); animExtra=vec3(0.0);
-  float side = (aPart==1.0||aPart==3.0) ? 1.0 : -1.0;
-  if(aPart>0.5 && aPart<2.5){
-    // Relaxed natural rest angle (1.07 rad vs harsh 1.24) + smooth deltoid weight w!
-    low=1.07;
-    if(st<0.5){ a=sw*0.045; low=1.07+sw*0.018; }
-    else if(st<1.5){ a=-sw*0.76*side*amp; low=1.04; }
-    else if(st<2.5){
-      float k=fract(ph);
-      float strike=smoothstep(0.0,0.75,pow(k,2.4));
-      if(side>0.0){ low=0.22; a=mix(-2.45,-0.1,strike); yaw=mix(-0.24,0.26,strike); }
-      else { low=0.76; a=-0.52+sin(k*6.283)*0.12; }
+  float ph = aAnim.x, st = aAnim.y, amp = aAnim.z, fall = aAnim.w;
+  float seed = aStyle.w;
+  float tau = 6.2831853;
+  float sw = sin(ph * tau);
+  float cw = cos(ph * tau);
+  float w = aMat.z;
+  float ampC = min(amp, 1.45);
+
+  vec3 p = position;
+  mat3 nM = mat3(1.0);
+  vec3 bob = vec3(0.0);
+
+  // Shared upper-body waist lean & counter-twist (keeps shoulders, head & cape 100% watertight!)
+  float leanX = 0.0, twistY = 0.0, swayZ = 0.0;
+  if (st < 0.5) {
+    swayZ = sin(ph * tau * 0.5 + seed * tau) * 0.022;
+  } else if (st < 1.5) {
+    leanX = 0.065 + 0.065 * ampC;
+    twistY = sw * 0.11 * ampC;
+    swayZ = -sw * 0.025 * min(1.0, ampC);
+  } else if (st < 2.5) {
+    float k = fract(ph);
+    float strike = smoothstep(0.0, 0.72, pow(k, 2.2));
+    twistY = mix(-0.24, 0.24, strike);
+    leanX = mix(-0.07, 0.15, strike);
+  } else if (st > 3.5 && st < 4.5) {
+    leanX = -0.05; // slight counter-balance when cradling heavy cargo
+    twistY = sw * 0.045 * ampC;
+  } else if (st > 4.5 && st < 5.5) {
+    leanX = 0.05 + 0.08 * ampC;
+  } else if (st > 5.5 && st < 6.5) {
+    twistY = -0.32; // archer stance: left bow shoulder angled toward target
+    leanX = 0.05;
+  } else if (st > 6.5 && st < 7.5) {
+    leanX = 0.22 + abs(sw) * 0.06; // organic harvesting stoop
+    twistY = sw * 0.14;
+  } else if (st > 7.5 && st < 8.5) {
+    // Chatting / greeting / saluting the King
+    leanX = 0.04 + sin(ph * tau * 2.0) * 0.025;
+    twistY = sin(ph * tau + seed * 3.14) * 0.08;
+  } else if (st > 8.5) {
+    // Bucket-brigade firefighting heave!
+    float k = fract(ph);
+    float heave = smoothstep(0.0, 0.65, pow(k, 2.0));
+    leanX = mix(-0.18, 0.28, heave);
+  }
+
+  float side = (aPart == 1.0 || aPart == 3.0) ? 1.0 : -1.0;
+
+  if (aPart > 0.5 && aPart < 2.5) {
+    // Human arms (part 1 = left +X shield/bow, part 2 = right -X weapon/tool/draw)
+    float a = 0.0, low = 1.06, yaw = 0.0, elb = 0.22;
+    if (st < 0.5) {
+      a = sw * 0.045 * side;
+      low = 1.06 + sw * 0.018;
+      elb = 0.24 + cw * 0.04;
+    } else if (st < 1.5) {
+      a = -sw * 0.72 * side * min(1.28, ampC);
+      low = 1.02 - 0.04 * max(0.0, ampC - 1.0);
+      elb = 0.28 + max(0.0, -sw * side) * 0.52 * min(1.25, ampC);
+    } else if (st < 2.5) {
+      // FIXED handedness: right arm (side < 0) swings weapon/tool; left arm (side > 0) braces shield!
+      float k = fract(ph);
+      float strike = smoothstep(0.0, 0.72, pow(k, 2.2));
+      if (side < 0.0) {
+        low = mix(0.18, 0.52, strike);
+        a = mix(-2.45, -0.14, strike);
+        yaw = mix(0.22, -0.26, strike);
+        elb = mix(0.88, 0.16, strike);
+      } else {
+        low = 0.72;
+        a = -0.62 + sin(k * tau) * 0.14;
+        yaw = -0.22;
+        elb = 0.62;
+      }
+    } else if (st > 3.5 && st < 4.5) {
+      // Cradling visible 3D cargo bundle in both bent forearms
+      low = 0.72;
+      a = -0.74 + sw * 0.05;
+      yaw = side * 0.28;
+      elb = 0.88;
+    } else if (st > 4.5 && st < 5.5) {
+      // Mounted cavalry: left holds reins/shield, right holds weapon ready
+      if (side < 0.0) { low = 0.58; a = -0.78 + sw * 0.10 * ampC; elb = 0.52; }
+      else { low = 0.74; a = -0.92 + sw * 0.06 * ampC; elb = 0.68; }
+    } else if (st > 5.5 && st < 6.5) {
+      // FIXED archery: left arm (side > 0) holds bow steady; right arm (side < 0) draws string back!
+      float k = fract(ph);
+      float draw = k < 0.62 ? smoothstep(0.0, 0.58, k) : (1.0 - smoothstep(0.62, 0.76, k));
+      if (side > 0.0) {
+        low = 0.14; a = -1.46; yaw = -0.18; elb = 0.08;
+      } else {
+        low = 0.24; a = mix(-1.26, -0.58, draw); yaw = mix(0.12, 0.44, draw); elb = mix(0.35, 1.38, draw);
+      }
+    } else if (st > 6.5 && st < 7.5) {
+      // Farming / sowing / orchard harvest
+      low = 0.54;
+      a = -0.88 + sw * 0.42 * side;
+      elb = 0.46 + abs(sw) * 0.22;
+    } else if (st > 7.5 && st < 8.5) {
+      // Expressive conversation wave / royal salute (right hand gestures warmly!)
+      if (side < 0.0) {
+        low = 0.46 - max(0.0, sw) * 0.22;
+        a = -1.18 + sin(ph * tau * 2.0) * 0.26;
+        yaw = -0.16 + cw * 0.14;
+        elb = 0.86 + sw * 0.22;
+      } else {
+        low = 0.96; a = -0.22 + sw * 0.08; elb = 0.42;
+      }
+    } else if (st > 8.5) {
+      // Bucket-brigade water splash heave!
+      float k = fract(ph);
+      float heave = smoothstep(0.0, 0.65, pow(k, 2.0));
+      low = 0.62;
+      a = mix(-0.12, -1.68, heave);
+      yaw = side * 0.24;
+      elb = mix(0.75, 0.22, heave);
     }
-    else if(st>3.5 && st<4.5){ low=0.34; a=-1.02+sw*0.06; }
-    else if(st>4.5 && st<5.5){ low=0.48; a=-0.86+sw*0.08*amp; }
-    else if(st>5.5 && st<6.5){ low=0.14; a=-1.42+(side<0.0 ? 0.04 : max(0.0,sw)*0.30); }
-    else if(st>6.5){ low=0.48; a=-0.94+sw*0.38*side; }
-    animR = rotY(yaw*w)*rotX(a*w)*rotZ(-side*low*w);
-  } else if(aPart>2.5 && aPart<4.5){
-    if((st>0.5 && st<1.5) || (st>3.5 && st<4.5)) a=sw*0.80*side*amp;
-    animR=rotX(a*w);
-  } else if(aPart>4.5 && aPart<6.5){
-    float s2 = aPart==5.0 ? 1.0 : -1.0;
-    a = sw*0.92*s2*amp;
-    animR=rotX(a);
-  } else if(aPart>6.5){
-    // King's flowing royal velvet cape: gentle desert breeze while standing, billowing stride when moving!
-    float walkLift = (st>0.5 && st<1.5) ? 0.24*amp + abs(sw)*0.09*amp : 0.04;
-    float breeze = sin(ph*6.2831853 + position.x*14.0 - w*4.2) * (0.012 + 0.016*amp) * w * w;
-    animR = rotX(-(walkLift + sin(ph*6.2831853)*0.035) * w);
-    animExtra = vec3(0.0, 0.0, -breeze);
+
+    // Hierarchical forearm elbow bend before shoulder rotation (eb=1.0 across all shields/weapons >= 0.142!)
+    float eb = smoothstep(0.104, 0.138, abs(position.x));
+    if (eb > 0.001) {
+      vec3 ep = vec3(side * 0.122, 0.408, -0.016);
+      mat3 eR = rotY(-side * elb * eb);
+      p = eR * (p - ep) + ep;
+      nM = eR * nM;
+    }
+    mat3 sR = rotY(yaw * w) * rotX(a * w) * rotZ(-side * low * w);
+    p = sR * (p - aPivot) + aPivot;
+    nM = sR * nM;
+    // Inherit full waist lean/twist so shoulders never separate from torso
+    vec3 wp = vec3(0.0, 0.275, -0.006);
+    mat3 tR = rotY(twistY) * rotX(leanX) * rotZ(swayZ);
+    p = tR * (p - wp) + wp;
+    nM = tR * nM;
+  } else if (aPart > 2.5 && aPart < 4.5) {
+    // Human legs with realistic knee flexion!
+    float a = 0.0, knee = 0.0, splay = 0.0;
+    if ((st > 0.5 && st < 1.5) || (st > 3.5 && st < 4.5)) {
+      float str = min(1.25, ampC);
+      a = sw * 0.78 * side * str;
+      // Shin bends backward (+rotX) on leg lift / push-off
+      knee = (0.08 + 0.56 * max(0.0, sin((ph - 0.14) * tau) * side)) * min(1.2, str);
+    } else if (st > 4.5 && st < 5.5) {
+      // Natural seated cavalry riding posture straddling horse barrel!
+      a = -0.58;
+      knee = 0.76;
+      splay = side * 0.22;
+    } else if (st > 5.5 && st < 6.5) {
+      a = side * 0.14;
+      knee = 0.10;
+    } else if (st > 1.5 && st < 2.5) {
+      float k = fract(ph);
+      a = side * mix(0.10, 0.20, smoothstep(0.0, 0.72, pow(k, 2.2)));
+      knee = 0.12;
+    }
+    float kb = 1.0 - smoothstep(0.118, 0.165, position.y);
+    if (kb > 0.001 && knee > 0.001) {
+      vec3 kp = vec3(aPivot.x, 0.142, 0.0);
+      mat3 kR = rotX(knee * kb);
+      p = kR * (p - kp) + kp;
+      nM = kR * nM;
+    }
+    mat3 hR = rotZ(splay * w) * rotX(a * w);
+    p = hR * (p - aPivot) + aPivot;
+    nM = hR * nM;
+  } else if (aPart > 4.5 && aPart < 6.5) {
+    // Horse legs (gallop phase offset)
+    float s2 = aPart == 5.0 ? 1.0 : -1.0;
+    float a = sw * 0.90 * s2 * min(1.3, ampC);
+    mat3 hR = rotX(a);
+    p = hR * (p - aPivot) + aPivot;
+    nM = hR * nM;
+  } else if (aPart > 6.5 && aPart < 7.5) {
+    // King's flowing royal velvet cape (inherits waist lean & billows naturally)
+    float walkLift = (st > 0.5 && st < 1.5) ? 0.24 * ampC + abs(sw) * 0.09 * ampC : 0.04;
+    float breeze = sin(ph * tau + position.x * 14.0 - w * 4.2) * (0.012 + 0.016 * ampC) * w * w;
+    mat3 cR = rotX(-(walkLift + sw * 0.035) * w);
+    p = cR * (p - aPivot) + aPivot + vec3(0.0, 0.0, -breeze);
+    nM = cR * nM;
+    vec3 wp = vec3(0.0, 0.275, -0.006);
+    mat3 tR = rotY(twistY) * rotX(leanX) * rotZ(swayZ);
+    p = tR * (p - wp) + wp;
+    nM = tR * nM;
+  } else if (aPart > 7.5 && aPart < 8.5) {
+    // Horse neck & head: rhythmic gallop bob when moving, gentle nod when resting!
+    float nod = ampC > 0.05 ? sin(ph * tau - 0.6) * 0.16 * min(1.2, ampC) : sin(ph * tau * 0.5 + seed * tau) * 0.06;
+    float look = ampC < 0.05 ? sin(ph * tau * 0.35 + seed * 11.0) * 0.12 : 0.0;
+    mat3 nR = rotY(look) * rotX(nod);
+    p = nR * (p - aPivot) + aPivot;
+    nM = nR * nM;
+  } else if (aPart > 8.5) {
+    // Horse tail: organic swish & gallop trail lift!
+    float swish = sin(ph * tau * 0.8 + seed * 9.0) * (0.14 + 0.10 * min(1.0, ampC));
+    float lift = 0.24 * min(1.2, ampC) + abs(sw) * 0.08 * min(1.0, ampC);
+    mat3 tlR = rotY(swish) * rotX(lift);
+    p = tlR * (p - aPivot) + aPivot;
+    nM = tlR * nM;
   } else {
-    if(st<0.5) {
+    // Torso, pelvis & head (aPart == 0)
+    // Organic head look-around / attentive nod above neck (y > 0.440)
+    float hw = smoothstep(0.436, 0.456, position.y);
+    if (hw > 0.001 && (st < 0.5 || (st > 7.5 && st < 8.5))) {
+      float hy = st < 0.5
+        ? sin(ph * tau * 0.5 + seed * 12.56) * 0.24 * smoothstep(0.15, 0.85, sin(ph * tau * 0.25 + seed * 7.0) * 0.5 + 0.5)
+        : sin(ph * tau * 1.0 + seed * 4.0) * 0.10;
+      float hx = st < 0.5
+        ? sin(ph * tau * 0.35 + seed * 5.0) * 0.05
+        : sin(ph * tau * 2.0) * 0.11;
+      vec3 np = vec3(0.0, 0.442, -0.004);
+      mat3 hdR = rotY(hy * hw) * rotX(hx * hw);
+      p = hdR * (p - np) + np;
+      nM = hdR * nM;
+    }
+    if (st < 0.5) {
       float breath = smoothstep(0.28, 0.44, position.y);
-      animBob=vec3(0.0, sw*0.0045*breath, 0.0);
+      bob.y += sw * 0.0048 * breath;
     }
-    if(st>1.5 && st<2.5){
-      float k=fract(ph);
-      animF = rotY(mix(-0.18,0.18,pow(k,2.2)));
+    // Smooth waist bend/twist across human torso (horses stay level because st==5 has pitch bob)
+    float tw = smoothstep(0.265, 0.340, position.y);
+    if (tw > 0.001 && !(st > 4.5 && st < 5.5 && abs(position.z) > 0.11)) {
+      vec3 wp = vec3(0.0, 0.275, -0.006);
+      mat3 tR = rotY(twistY * tw) * rotX(leanX * tw) * rotZ(swayZ * tw);
+      p = tR * (p - wp) + wp;
+      nM = tR * nM;
     }
   }
-  if((st>0.5&&st<1.5)||(st>3.5&&st<4.5)) animBob=vec3(0.0,abs(sw)*0.014*amp,0.0);
-  if(st>4.5&&st<5.5) animBob=vec3(0.0,abs(sw)*0.017*amp,0.0);
-  if(st>2.5&&st<3.5){
-    float e=1.0-pow(1.0-clamp(fall,0.0,1.0),3.0);
-    animF=rotX(-1.52*e);
-    animBob=vec3(0.0,-0.025*e,0.0);
+
+  // Vertical gait bounce
+  if ((st > 0.5 && st < 1.5) || (st > 3.5 && st < 4.5)) bob.y += abs(sw) * 0.015 * min(1.3, ampC);
+  if (st > 4.5 && st < 5.5) bob.y += abs(sw) * 0.019 * min(1.3, ampC);
+
+  // Smooth eased death collapse
+  if (st > 2.5 && st < 3.5) {
+    float e = 1.0 - pow(1.0 - clamp(fall, 0.0, 1.0), 3.0);
+    vec3 fp = vec3(0.0, 0.06, 0.0);
+    mat3 fR = rotX(-1.52 * e);
+    p = fR * (p - fp) + fp;
+    nM = fR * nM;
+    bob.y -= 0.025 * e;
   }
+
+  animPos = p + bob;
+  animNrmM = nM;
 }`;
 
-export function injectAnim(mat: THREE.Material, depth = false) {
+export function injectAnim(mat: THREE.Material, depth = false, uRimCol?: { value: THREE.Color }) {
+  const rimU = uRimCol ?? { value: new THREE.Color(1.0, 0.90, 0.72) };
   mat.onBeforeCompile = (sh) => {
-    sh.vertexShader = ANIM_HEAD + (depth ? '\n' : '\nvarying float vMatClass;\nvarying float vVertAO;\n') + sh.vertexShader;
+    if (!depth) sh.uniforms.uUnitRimCol = rimU;
+    sh.vertexShader = ANIM_HEAD + (depth ? '\n' : '\nvarying float vMatClass;\nvarying float vVertAO;\nvarying float vHitFlash;\n') + sh.vertexShader;
     if (!depth) {
       sh.vertexShader = sh.vertexShader.replace(
         '#include <beginnormal_vertex>',
-        'computeAnim(); vec3 objectNormal = animF*(animR*vec3(normal));\n#ifdef USE_TANGENT\nvec3 objectTangent = vec3(tangent.xyz);\n#endif',
+        'computeAnim(); vec3 objectNormal = animNrmM * vec3(normal);\n#ifdef USE_TANGENT\nvec3 objectTangent = vec3(tangent.xyz);\n#endif',
       );
       sh.vertexShader = sh.vertexShader.replace(
         '#include <color_vertex>',
@@ -1292,11 +1519,25 @@ export function injectAnim(mat: THREE.Material, depth = false) {
         #ifdef USE_BATCHING_COLOR
           vColor *= getBatchingColor( getIndirectIndex( gl_DrawID ) );
         #endif
+        // Subtle per-person natural skin & hair tone diversity (zero clone crowds!)
+        if (aMat.y > 0.16 && aMat.y < 0.34) {
+          float sk = aStyle.x; // -1..+1 warm desert skin shift
+          vColor.rgb *= vec3(1.0 + sk * 0.11, 1.0 + sk * 0.14 - abs(sk) * 0.02, 1.0 + sk * 0.17);
+        } else if (aMat.y > 0.42 && aMat.y < 0.53 && position.y > 0.43) {
+          float hr = aStyle.y; // 0=espresso, 0.5=warm chestnut, 1=distinguished silver-gray
+          vec3 elder = vec3(0.46, 0.43, 0.39);
+          vec3 auburn = vec3(0.18, 0.085, 0.042);
+          if (hr > 0.78) vColor.rgb = mix(vColor.rgb, elder, smoothstep(0.78, 1.0, hr));
+          else if (hr > 0.35) vColor.rgb = mix(vColor.rgb, auburn, smoothstep(0.35, 0.78, hr) * 0.65);
+          else vColor.rgb *= mix(0.55, 1.05, hr / 0.35);
+        }
         vColor.rgb *= mix( 1.0, 0.72, clamp( aAnim.w, 0.0, 1.0 ) );
         vMatClass = aMat.y;
-        vVertAO = mix( 0.80, 1.05, smoothstep( 0.0, 0.44, position.y ) );`,
+        vHitFlash = clamp( aStyle.z, 0.0, 1.0 );
+        // Stylized overhead RTS vertical luminance gradient (grounded dark boots -> crisp bright torso/face)
+        vVertAO = mix( 0.76, 1.08, smoothstep( 0.0, 0.47, position.y ) );`,
       );
-      sh.fragmentShader = 'varying float vMatClass;\nvarying float vVertAO;\n' + sh.fragmentShader;
+      sh.fragmentShader = 'uniform vec3 uUnitRimCol;\nvarying float vMatClass;\nvarying float vVertAO;\nvarying float vHitFlash;\n' + sh.fragmentShader;
       sh.fragmentShader = sh.fragmentShader.replace(
         '#include <color_fragment>',
         '#include <color_fragment>\ndiffuseColor.rgb *= vVertAO;',
@@ -1304,8 +1545,8 @@ export function injectAnim(mat: THREE.Material, depth = false) {
       sh.fragmentShader = sh.fragmentShader.replace(
         '#include <roughnessmap_fragment>',
         `float roughnessFactor = 0.84;
-        if (vMatClass > 0.94) roughnessFactor = 0.21;
-        else if (vMatClass > 0.76) roughnessFactor = 0.27;
+        if (vMatClass > 0.94) roughnessFactor = 0.20;
+        else if (vMatClass > 0.76) roughnessFactor = 0.26;
         else if (vMatClass > 0.54) roughnessFactor = 0.50;
         else if (vMatClass > 0.40) roughnessFactor = 0.56;
         else if (vMatClass > 0.16) roughnessFactor = 0.62;`,
@@ -1313,21 +1554,25 @@ export function injectAnim(mat: THREE.Material, depth = false) {
       sh.fragmentShader = sh.fragmentShader.replace(
         '#include <metalnessmap_fragment>',
         `float metalnessFactor = 0.02;
-        if (vMatClass > 0.94) metalnessFactor = 0.86;
-        else if (vMatClass > 0.76) metalnessFactor = 0.76;
+        if (vMatClass > 0.94) metalnessFactor = 0.88;
+        else if (vMatClass > 0.76) metalnessFactor = 0.78;
         else if (vMatClass > 0.54) metalnessFactor = 0.06;`,
       );
       sh.fragmentShader = sh.fragmentShader.replace(
         '#include <opaque_fragment>',
         `// Warm subsurface wrap bounce on human skin (prevents harsh flat shadows on faces!)
         if (vMatClass > 0.16 && vMatClass < 0.34) {
-          outgoingLight += diffuseColor.rgb * vec3(0.14, 0.08, 0.055);
+          outgoingLight += diffuseColor.rgb * vec3(0.14, 0.08, 0.055) * (0.35 + 0.65 * max(uUnitRimCol.r, uUnitRimCol.b));
         }
-        // Subtle warm desert-sun Fresnel rim so human silhouettes pop cleanly over sand & stone
+        // Time-of-day aware Fresnel silhouette rim (warm sun by day, fiery sunset, pale moonlight at night!)
         float rimN = 1.0 - clamp(abs(dot(normalize(normal), normalize(vViewPosition))), 0.0, 1.0);
-        float rimPow = pow(rimN, 3.1);
-        float rimStr = vMatClass > 0.76 ? 0.24 : (vMatClass > 0.16 && vMatClass < 0.34 ? 0.12 : 0.085);
-        outgoingLight += vec3(1.0, 0.90, 0.72) * rimPow * rimStr;
+        float rimPow = pow(rimN, 2.9);
+        float rimStr = vMatClass > 0.76 ? 0.28 : (vMatClass > 0.16 && vMatClass < 0.34 ? 0.14 : 0.105);
+        outgoingLight += uUnitRimCol * rimPow * rimStr;
+        // Brief crisp combat hit-flash feedback
+        if (vHitFlash > 0.01) {
+          outgoingLight = mix(outgoingLight, vec3(1.15, 0.46, 0.34), vHitFlash * 0.58);
+        }
         #include <opaque_fragment>`,
       );
     } else {
@@ -1335,10 +1580,10 @@ export function injectAnim(mat: THREE.Material, depth = false) {
     }
     sh.vertexShader = sh.vertexShader.replace(
       '#include <begin_vertex>',
-      'vec3 transformed = animF*((animR*(position-animPiv))+animPiv-animFP+animExtra)+animFP+animBob;',
+      'vec3 transformed = animPos;',
     );
   };
-  mat.customProgramCacheKey = () => 'anim_v3_pbr_' + (depth ? 'd' : 'm');
+  mat.customProgramCacheKey = () => 'anim_v4_pbr_' + (depth ? 'd' : 'm');
 }
 
 export function injectFlagWave(mat: THREE.Material, uTime: { value: number }) {

@@ -836,13 +836,12 @@ function tickGarrisonPatrol(sim: Sim, a: SoloState) {
   if (!k) return;
   const kc = sim.center(k);
   const guards = [...sim.U.values()].filter(
-    (u) => u.team === 0 && u.mode === 'idle' && u.type !== 'peasant' && u.type !== 'king',
+    (u) => u.team === 0 && u.mode === 'idle' && u.type !== 'peasant' && u.type !== 'king' && UNITS[u.type].role !== 'siege',
   );
   if (!guards.length) return;
-  // Move 1-3 idle guards to scenic patrol waypoints around gates, towers, and roads
-  const n = Math.min(3, guards.length);
+  // Build dynamic waypoints around real city gates, towers, markets, barracks & perimeter corners
   const D = a.D;
-  const waypoints = [
+  const waypoints: { x: number; z: number }[] = [
     { x: kc.x, z: kc.z + D + 2 },
     { x: kc.x, z: kc.z - D - 2 },
     { x: kc.x + D + 2, z: kc.z },
@@ -854,26 +853,34 @@ function tickGarrisonPatrol(sim: Sim, a: SoloState) {
     { x: kc.x + 4, z: kc.z + 6 },
     { x: kc.x - 4, z: kc.z + 6 },
   ];
+  for (const b of sim.B.values()) {
+    if (b.team !== 0 || b.prog < 1) continue;
+    if (['gate', 'market', 'barracks', 'roundtower', 'tower', 'lookout', 'granary'].includes(b.type)) {
+      const dp = sim.doorPos(b);
+      waypoints.push({ x: dp.x, z: dp.z });
+    }
+  }
+  const n = Math.min(3, guards.length);
   for (let i = 0; i < n; i++) {
-    const u = guards[Math.floor(Math.random() * guards.length)];
+    const idx = Math.floor(Math.random() * guards.length);
+    const u = guards.splice(idx, 1)[0];
     const wp = waypoints[Math.floor(Math.random() * waypoints.length)];
     const wx = Math.max(4, Math.min(sim.N - 4, wp.x + (Math.random() - 0.5) * 3));
     const wz = Math.max(4, Math.min(sim.N - 4, wp.z + (Math.random() - 0.5) * 3));
-    if (isTileWalkable(sim, Math.floor(wx), Math.floor(wz))) {
+    if (isTileWalkable(sim, Math.floor(wx), Math.floor(wz)) && sim.goTo(u, wx, wz)) {
       u.order = 'guard'; u.mode = 'move';
       u.ox = wx; u.oz = wz;
-      sim.goTo(u, wx, wz);
     }
   }
 }
 
 function tickKingStroll(sim: Sim, a: SoloState) {
   const king = [...sim.U.values()].find((u) => u.team === 0 && u.type === 'king' && u.mode !== 'dead');
-  if (!king || king.mode === 'move') return;
+  if (!king || (king.mode === 'move' && king.pi < king.path.length)) return;
   const k = sim.keepOf(0);
   if (!k) return;
   const kc = sim.center(k);
-  // Pick a scenic landmark: keep plaza, campfire, market, garden, church, or latest construction!
+  // Pick a scenic landmark: keep plaza, campfire, market, garden, church, gate, or latest construction!
   const landmarks: { x: number; z: number }[] = [
     { x: kc.x + 0.4, z: kc.z + 2.8 },
     { x: kc.x - 2.2, z: kc.z + 4.2 },
@@ -883,19 +890,34 @@ function tickKingStroll(sim: Sim, a: SoloState) {
     landmarks.push({ x: a.lastNewX + 1.5, z: a.lastNewZ + 1.5 });
   }
   for (const b of sim.B.values()) {
-    if (b.team === 0 && ['market', 'garden', 'statue', 'cathedral', 'church', 'chapel', 'inn', 'maypole', 'barracks'].includes(b.type)) {
-      landmarks.push({ x: b.x + 1.5, z: b.z + BUILDINGS[b.type].fp[1] + 0.8 });
+    if (b.team === 0 && b.prog >= 1 && ['market', 'garden', 'statue', 'cathedral', 'church', 'chapel', 'inn', 'maypole', 'barracks', 'gate', 'well'].includes(b.type)) {
+      const dp = sim.doorPos(b);
+      landmarks.push({ x: dp.x, z: dp.z });
     }
   }
   const dest = landmarks[Math.floor(Math.random() * landmarks.length)];
   const dx = Math.max(4, Math.min(sim.N - 4, dest.x));
   const dz = Math.max(4, Math.min(sim.N - 4, dest.z));
-  if (Math.hypot(dx - king.x, dz - king.z) > 1.5 && isTileWalkable(sim, Math.floor(dx), Math.floor(dz))) {
+  if (Math.hypot(dx - king.x, dz - king.z) > 1.5 && isTileWalkable(sim, Math.floor(dx), Math.floor(dz)) && sim.goTo(king, dx, dz)) {
     king.order = 'guard';
     king.mode = 'move';
     king.ox = dx;
     king.oz = dz;
-    sim.goTo(king, dx, dz);
+    // Assign 1-2 nearest idle guards as a respectful royal escort flanking His Majesty!
+    const escorts = [...sim.U.values()]
+      .filter((u) => u.team === 0 && u.mode === 'idle' && u.type !== 'peasant' && u.type !== 'king' && UNITS[u.type].role !== 'siege')
+      .sort((x, y) => Math.hypot(x.x - king.x, x.z - king.z) - Math.hypot(y.x - king.x, y.z - king.z))
+      .slice(0, 2);
+    const heading = Math.atan2(dx - king.x, dz - king.z);
+    for (let i = 0; i < escorts.length; i++) {
+      const sideAng = heading + Math.PI + (i === 0 ? -0.65 : 0.65);
+      const ex = Math.max(4, Math.min(sim.N - 4, dx + Math.sin(sideAng) * 2.1));
+      const ez = Math.max(4, Math.min(sim.N - 4, dz + Math.cos(sideAng) * 2.1));
+      const g = escorts[i];
+      if (isTileWalkable(sim, Math.floor(ex), Math.floor(ez)) && sim.goTo(g, ex, ez)) {
+        g.order = 'guard'; g.mode = 'move'; g.ox = ex; g.oz = ez;
+      }
+    }
   }
 }
 

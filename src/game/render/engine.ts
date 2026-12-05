@@ -17,7 +17,55 @@ const CITIZEN_TUNICS = [
   0x649a96, // dusty turquoise
   0xb86866, // madder rose
   0x9d7d99, // warm plum wool
+  0xc99c6d, // camel sand
+  0x7c9b78, // pistachio silk
 ];
+
+/** Role-specific citizen tunic colors so jobs read effortlessly from overhead RTS camera! */
+const JOB_TUNIC: Record<string, number> = {
+  farm: 0xaab068, orchard: 0x8ea96b, hopsfarm: 0x7f9f6c, dairy: 0xd8c38d, pigfarm: 0xba926a, hunter: 0x6f855c,
+  woodcutter: 0x6b8c66, quarry: 0x9b9284, ironmine: 0x6e737b,
+  bakery: 0xf4ecdc, mill: 0xeadfc8, butcher: 0xb4625e,
+  brewery: 0xc98a4a, inn: 0xb66852, market: 0xd8a84e,
+  blacksmith: 0x5c5b63, armourer: 0x626b78, fletcher: 0x77946f, poleturner: 0x997c5b, oilsmelter: 0x7a5948,
+  well: 0x549ea3, pharmacy: 0x6ca193,
+  chapel: 0xefe7d6, church: 0xe6dcc7, cathedral: 0x9a7aa8, shrine: 0xe8d9b8,
+};
+
+/** Turban cloth accents for merchants, builders & varied desert townsfolk. */
+const TURBAN_COLORS = [0xf2e8d2, 0xd8b468, 0x6994a8, 0xc87454, 0x89a07c, 0xa77892];
+
+/** Visual resource cargo shape + tint color carried in workers' cradled hands. */
+const CARGO_STYLE: Record<Res, { kind: 'log' | 'sack' | 'crate' | 'bucket'; color: number }> = {
+  wood: { kind: 'log', color: 0x8c5a32 },
+  stone: { kind: 'crate', color: 0xb8b0a0 },
+  iron: { kind: 'crate', color: 0x5c6674 },
+  gold: { kind: 'crate', color: 0xf2c249 },
+  weapons: { kind: 'crate', color: 0x8594a8 },
+  armor: { kind: 'crate', color: 0x9aa6b8 },
+  wheat: { kind: 'sack', color: 0xe4bf58 },
+  hops: { kind: 'sack', color: 0x7da452 },
+  flour: { kind: 'sack', color: 0xf4eee0 },
+  bread: { kind: 'sack', color: 0xd69648 },
+  apples: { kind: 'sack', color: 0xd9564a },
+  cheese: { kind: 'sack', color: 0xf2c952 },
+  meat: { kind: 'sack', color: 0xb8504a },
+  milk: { kind: 'bucket', color: 0xf3f0e6 },
+  pigs: { kind: 'sack', color: 0xd8a490 },
+  water: { kind: 'bucket', color: 0x3ea8c8 },
+  ale: { kind: 'bucket', color: 0xc27832 },
+};
+
+/** Helper to stamp uniform vertex color onto a simple geometry so multi-color props merge cleanly. */
+function colorGeo(g: THREE.BufferGeometry, hex: number): THREE.BufferGeometry {
+  const n = g.getAttribute('position').count;
+  const c = new THREE.Color().setHex(hex, THREE.SRGBColorSpace);
+  const arr = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { arr[i * 3] = c.r; arr[i * 3 + 1] = c.g; arr[i * 3 + 2] = c.b; }
+  g.setAttribute('color', new THREE.BufferAttribute(arr, 3));
+  g.deleteAttribute('uv');
+  return g;
+}
 
 /** Create a soft radial ambient-occlusion contact shadow texture for grounding humans onto desert sand. */
 function makeContactShadowTex(): THREE.CanvasTexture {
@@ -340,6 +388,14 @@ export class Engine {
   warhorseMesh!: THREE.InstancedMesh;
   siegeMeshes = new Map<string, THREE.InstancedMesh>();
   unitShadows!: THREE.InstancedMesh;
+  cargoLogMesh!: THREE.InstancedMesh;
+  cargoSackMesh!: THREE.InstancedMesh;
+  cargoCrateMesh!: THREE.InstancedMesh;
+  cargoBucketMesh!: THREE.InstancedMesh;
+  hatStrawMesh!: THREE.InstancedMesh;
+  hatCapMesh!: THREE.InstancedMesh;
+  hatTurbanMesh!: THREE.InstancedMesh;
+  workToolMesh!: THREE.InstancedMesh;
   teamDots!: THREE.InstancedMesh;
   rings!: THREE.InstancedMesh;
   arrows!: THREE.InstancedMesh;
@@ -359,10 +415,11 @@ export class Engine {
   fr = new THREE.Frustum(); pv = new THREE.Matrix4();
   seenB = -1; seenT = -1; seenM = -1; itemT = 0; time = 0;
   selected = new Set<number>(); selBuilding = 0;
-  burnT = 0; smokeT = 0; dustT = 0; trailT = 0;
+  burnT = 0; smokeT = 0; dustT = 0; trailT = 0; stepFxT = 0;
   minimapBase: HTMLCanvasElement | null = null; minimapV = -1;
   unsub: (() => void) | null = null;
   animMat!: THREE.MeshStandardMaterial; depthMat!: THREE.MeshDepthMaterial;
+  uUnitRimCol = { value: new THREE.Color(1.0, 0.90, 0.72) };
   pmremRT: THREE.WebGLRenderTarget | null = null;
   contactShadowTex: THREE.CanvasTexture | null = null;
   contextLost = false;
@@ -426,7 +483,7 @@ export class Engine {
     this.buildEnvironment();
     this.buildSky();
     this.animMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.78, metalness: 0.08 });
-    injectAnim(this.animMat);
+    injectAnim(this.animMat, false, this.uUnitRimCol);
     this.depthMat = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
     injectAnim(this.depthMat, true);
 
@@ -625,7 +682,59 @@ export class Engine {
     this.selBox = new THREE.LineSegments(this.selBoxGeo, new THREE.LineBasicMaterial({ color: 0xffe08a }));
     this.selBox.visible = false; this.selBox.frustumCulled = false;
 
-    this.scene.add(this.arrows, this.fireArrows, this.bolts, this.stones, this.firePots, this.unitShadows, this.teamDots, this.rings, this.selBox);
+    // Instanced 3D carried resource props (logs, sacks/sheaves, stone/iron crates, oak water buckets)
+    const propMat = () => new THREE.MeshStandardMaterial({ roughness: 0.78, metalness: 0.08 });
+    const propVCMat = () => new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.76, metalness: 0.10 });
+    const mkProp = (geo: THREE.BufferGeometry, cap: number, mat: THREE.Material) => {
+      const im = new THREE.InstancedMesh(geo, mat, cap);
+      im.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      im.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3);
+      im.instanceColor.setUsage(THREE.DynamicDrawUsage);
+      im.count = 0; im.frustumCulled = false; im.castShadow = false; im.receiveShadow = true;
+      return im;
+    };
+    // 3 stacked timber logs bound together
+    const mkMerged = (parts: THREE.BufferGeometry[]) => { const m = mergeMany(parts); for (const p of parts) p.dispose(); return m; };
+    const log1 = new THREE.CylinderGeometry(0.055, 0.055, 0.44, 6).rotateZ(Math.PI / 2); log1.translate(0, -0.02, -0.05);
+    const log2 = new THREE.CylinderGeometry(0.055, 0.055, 0.44, 6).rotateZ(Math.PI / 2); log2.translate(0, -0.02, 0.05);
+    const log3 = new THREE.CylinderGeometry(0.055, 0.055, 0.44, 6).rotateZ(Math.PI / 2); log3.translate(0, 0.06, 0);
+    this.cargoLogMesh = mkProp(mkMerged([log1, log2, log3]), 180, propMat());
+    // Rounded tied burlap sack / produce basket
+    const sackB = new THREE.SphereGeometry(0.145, 7, 6); sackB.scale(1.18, 0.88, 0.96);
+    const sackTop = new THREE.ConeGeometry(0.065, 0.08, 6); sackTop.rotateX(Math.PI); sackTop.translate(0, 0.125, 0);
+    this.cargoSackMesh = mkProp(mkMerged([sackB, sackTop]), 260, propMat());
+    // Chiseled stone block / strapped supply crate
+    const crateG = new THREE.BoxGeometry(0.28, 0.19, 0.22);
+    this.cargoCrateMesh = mkProp(crateG, 180, propMat());
+    // Oak water bucket (natural warm wood staves, iron rim hoop & bright liquid top!)
+    const bBody = colorGeo(new THREE.CylinderGeometry(0.105, 0.082, 0.17, 7), 0x9b6b42);
+    const bRim = colorGeo(new THREE.CylinderGeometry(0.112, 0.112, 0.022, 7), 0x5c6672); bRim.translate(0, 0.055, 0);
+    const bTop = colorGeo(new THREE.CylinderGeometry(0.094, 0.094, 0.015, 7), 0x4cc9ec); bTop.translate(0, 0.082, 0);
+    this.cargoBucketMesh = mkProp(mkMerged([bBody, bRim, bTop]), 160, propVCMat());
+
+    // Instanced citizen job headgear (straw sun-hat, baker/priest cap, wrapped desert turban)
+    const sBrim = colorGeo(new THREE.ConeGeometry(0.175, 0.045, 10), 0xebd08c); sBrim.translate(0, 0.01, 0);
+    const sCrown = colorGeo(new THREE.CylinderGeometry(0.066, 0.082, 0.058, 9), 0xdab96a); sCrown.translate(0, 0.045, 0);
+    this.hatStrawMesh = mkProp(mkMerged([sBrim, sCrown]), 260, propVCMat());
+
+    const capG = new THREE.SphereGeometry(0.082, 8, 6); capG.scale(1.06, 0.72, 1.08); capG.translate(0, 0.022, 0);
+    this.hatCapMesh = mkProp(capG, 220, propMat());
+
+    const tWrap = new THREE.TorusGeometry(0.066, 0.030, 6, 10).rotateX(Math.PI / 2); tWrap.translate(0, 0.018, 0);
+    const tTop = new THREE.SphereGeometry(0.068, 7, 5); tTop.scale(1.0, 0.65, 1.0); tTop.translate(0, 0.036, 0);
+    this.hatTurbanMesh = mkProp(mkMerged([tWrap, tTop]), 320, propMat());
+
+    // Swinging iron work tool (axe/hammer/pick) held by active builders, woodcutters, miners & smiths
+    const tShaft = colorGeo(new THREE.CylinderGeometry(0.014, 0.015, 0.42, 5), 0x8b5d34); tShaft.translate(0, 0.16, 0);
+    const tHead = colorGeo(new THREE.BoxGeometry(0.038, 0.062, 0.165), 0xb8c4d4); tHead.translate(0, 0.35, 0.02);
+    this.workToolMesh = mkProp(mkMerged([tShaft, tHead]), 260, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.38, metalness: 0.55 }));
+
+    this.scene.add(
+      this.arrows, this.fireArrows, this.bolts, this.stones, this.firePots,
+      this.unitShadows, this.teamDots, this.rings, this.selBox,
+      this.cargoLogMesh, this.cargoSackMesh, this.cargoCrateMesh, this.cargoBucketMesh,
+      this.hatStrawMesh, this.hatCapMesh, this.hatTurbanMesh, this.workToolMesh,
+    );
   }
 
   buildBirds() {
@@ -697,6 +806,7 @@ export class Engine {
     const mk = (geo: THREE.BufferGeometry, cap: number) => {
       const g = geo.clone();
       g.setAttribute('aAnim', new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4).setUsage(THREE.DynamicDrawUsage));
+      g.setAttribute('aStyle', new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4).setUsage(THREE.DynamicDrawUsage));
       const m = new THREE.InstancedMesh(g, this.animMat, cap);
       m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       m.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3);
@@ -1156,6 +1266,11 @@ export class Engine {
   /** Attach a crisp floating Persian speech/thought bubble above a living unit or the King. */
   addBubble(unitId: number, x: number, z: number, speaker: string, text: string, isKing: boolean, dur = 7.2) {
     if (!text.trim()) return;
+    // Animate speaking citizen or King gesturing while their bubble appears
+    const speakerUnit = this.sim?.U.get(unitId);
+    if (speakerUnit && speakerUnit.mode === 'idle') {
+      speakerUnit.socialT = Math.max(speakerUnit.socialT || 0, Math.min(3.4, dur * 0.55));
+    }
     // Replace any existing bubble on the same unit (or old king bubble)
     this.bubbles = this.bubbles.filter((b) => !(b.unitId === unitId || (isKing && b.isKing)));
     this.bubbles.push({ unitId, x, z, speaker, text: text.trim(), isKing, t: 0, max: dur });
@@ -1574,6 +1689,10 @@ export class Engine {
     if (this.waterMat) {
       this.waterMat.color.setHex(0x1c79a4).lerp(WATER_NIGHT, 1 - day);
     }
+    // Time-of-day aware silhouette rim light on humans & armor (prevents bright yellow glow at night!)
+    this.uUnitRimCol.value.setRGB(0.28, 0.38, 0.62)
+      .lerp(_c.setRGB(1.0, 0.66, 0.34), duskK)
+      .lerp(_c.setRGB(1.0, 0.91, 0.74), day);
   }
 
   updateFireLights() {
@@ -1627,6 +1746,8 @@ export class Engine {
     const counts = this._unitCounts; counts.clear();
     const siegeCounts = this._siegeCounts; siegeCounts.clear();
     let horses = 0, warhorses = 0, dots = 0, shadows = 0;
+    let cLogs = 0, cSacks = 0, cCrates = 0, cBuckets = 0;
+    let hStraw = 0, hCap = 0, hTurban = 0, wTools = 0;
     for (const m of this.unitMeshes.values()) m.count = 0;
     const maxD2 = (this.q.maxDist + this.dist) ** 2, sph = _sph;
     const cam = this.camera.position;
@@ -1641,26 +1762,33 @@ export class Engine {
 
       const tCol = _tmp.set(TEAM_COLORS[u.team]);
       const isKing = u.type === 'king';
-      const fall = Math.min(1, u.deadT / 0.85), amp = u.mv > 0 ? 1 : 0;
+      const fall = Math.min(1, u.deadT / 0.85);
+      // Continuous movement speed scale drives stride length, torso lean & elbow swing!
+      const amp = u.mv > 0 ? u.mv : 0;
+      const homeType = def.body === 'peasant' && u.home ? sim.B.get(u.home)?.type : undefined;
 
       // Cloth-only instance color (skin, hair, leather, wood, steel & gold stay pure via aMat.x mask!)
       if (isKing) {
         _c.set(0xffffff);
       } else if (def.body === 'peasant') {
-        _c.set(CITIZEN_TUNICS[Math.abs(u.id * 3) % CITIZEN_TUNICS.length]);
+        if (u.mode === 'extinguish') _c.set(0x4c96b2);
+        else if (u.mode === 'build') _c.set(0xc97b50);
+        else if (homeType && JOB_TUNIC[homeType] !== undefined) _c.set(JOB_TUNIC[homeType]);
+        else _c.set(CITIZEN_TUNICS[Math.abs(u.id * 3) % CITIZEN_TUNICS.length]);
       } else {
-        _c.set(0xffffff).lerp(tCol, def.role === 'civil' ? 0.14 : 0.30);
+        _c.set(0xffffff).lerp(tCol, def.role === 'civil' ? 0.14 : 0.32);
       }
 
       const ti = Math.floor(u.z) * sim.N + Math.floor(u.x);
       const onWall = sim.occ[ti] && BUILDINGS[sim.B.get(sim.occ[ti])?.type || '']?.kind === 'wall' ? 0.92 : 0;
 
-      // Soft ambient-occlusion ground contact shadow beneath ALL alive humans & horses (including peasants!)
+      // Soft ambient-occlusion ground contact shadow beneath ALL alive humans & horses (subtle gait breath)
       if (u.mode !== 'dead' && !def.mesh && shadows < 1100) {
-        const sx = isKing ? 1.48 : def.horse ? 1.45 : 0.96;
-        const sz = def.horse ? 2.15 : sx;
+        const strideStretch = amp > 0 ? 1 + Math.abs(Math.sin(u.phase * 6.2831853)) * 0.14 * Math.min(1.2, amp) : 1;
+        const sx = isKing ? 1.52 : def.horse ? 1.48 : 0.98;
+        const sz = (def.horse ? 2.18 : sx) * strideStretch;
         _p.set(u.x, y + onWall + 0.022, u.z);
-        _q.setFromAxisAngle(_up, def.horse ? u.face : 0);
+        _q.setFromAxisAngle(_up, def.horse || amp > 0 ? u.face : 0);
         _m.compose(_p, _q, _s.set(sx, 1, sz));
         this.unitShadows.setMatrixAt(shadows++, _m);
       }
@@ -1697,31 +1825,139 @@ export class Engine {
       const body = this.unitMeshes.has(def.body) ? def.body : 'peasant';
       const mesh = this.unitMeshes.get(body)!, n = counts.get(body) || 0;
       if (n >= (this.unitCap.get(body) || 0)) continue;
-      // Subtle organic human height variation so townsfolk feel like real individuals
-      const hVar = isKing ? 1.0 : 0.96 + ((Math.abs(u.id * 7) % 5) * 0.022);
+      // Subtle organic human height & build variation so townsfolk feel like real individuals
+      const seedHash = ((Math.imul(u.id, 2654435761) >>> 0) % 1000) / 1000;
+      const hVar = isKing ? 1.0 : 0.94 + ((Math.abs(u.id * 7) % 7) * 0.020);
       const sc = isKing ? 2.62 : def.horse ? 1.88 : 2.20 * hVar;
-      const yy = y + onWall + (def.horse ? 0.31 * 1.88 : 0);
+      const yy = y + onWall + (def.horse ? 0.32 * 1.88 : 0);
       _p.set(u.x, yy, u.z);
       _q.setFromAxisAngle(_up, u.face);
       _m.compose(_p, _q, _s.set(sc, sc, sc));
       mesh.setMatrixAt(n, _m);
       mesh.setColorAt(n, _c);
-      (mesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).setXYZW(n, u.phase % 1, u.st, amp, fall);
+      const ph = u.phase % 1;
+      (mesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).setXYZW(n, ph, u.st, amp, fall);
+      // Per-person warm desert skin shift, hair shade (incl. elder silver-gray), combat hit-flash & seed
+      const skinShift = isKing ? 0.05 : (((u.id * 17) % 11) / 10 - 0.5) * 1.6;
+      const hairTone = isKing ? 0.08 : ((u.id * 29) % 100) / 100;
+      const hitFlash = u.hitT > 0 ? Math.min(1, u.hitT / 0.22) : 0;
+      (mesh.geometry.getAttribute('aStyle') as THREE.InstancedBufferAttribute).setXYZW(n, skinShift, hairTone, hitFlash, seedHash);
       counts.set(body, n + 1);
+
+      // ── Alive peasant 3D props: carried cargo bundles, job headgear & swinging work tools ──
+      if (u.mode !== 'dead' && def.body === 'peasant') {
+        const tau = 6.2831853;
+        const sw = Math.sin(ph * tau);
+        const sf = Math.sin(u.face), cf = Math.cos(u.face);
+        const walkBob = (u.st === 1 || u.st === 4) ? Math.abs(sw) * 0.015 * Math.min(1.3, amp) * sc : 0;
+        const breathBob = u.st === 0 ? sw * 0.0045 * sc : 0;
+
+        // 1) Visible 3D carried resource cargo or firefighting water bucket!
+        if (u.cargo || u.mode === 'extinguish') {
+          let kind: 'log' | 'sack' | 'crate' | 'bucket' = 'bucket';
+          let hex = 0x3ea8c8;
+          if (u.cargo) {
+            const rk = Object.keys(u.cargo)[0] as Res | undefined;
+            if (rk && CARGO_STYLE[rk]) { kind = CARGO_STYLE[rk].kind; hex = CARGO_STYLE[rk].color; }
+          }
+          const isSplash = u.st === 9;
+          const heave = isSplash ? THREE.MathUtils.smoothstep(Math.pow(ph, 2.0), 0.0, 0.65) : 0;
+          const fwdDist = isSplash ? (0.16 + heave * 0.28) * sc : 0.165 * sc;
+          const cy = yy + (isSplash ? (0.28 + Math.sin(heave * Math.PI) * 0.16) : 0.305) * sc + walkBob;
+          _p.set(u.x + sf * fwdDist, cy, u.z + cf * fwdDist);
+          _q.setFromAxisAngle(_up, u.face);
+          if (isSplash) { _q2.setFromAxisAngle(_xAxis, heave * 1.15); _q.multiply(_q2); }
+          const ps = hVar * 0.96;
+          _m.compose(_p, _q, _s.set(ps, ps, ps));
+          _tmp.set(hex);
+          if (kind === 'log' && cLogs < 180) {
+            this.cargoLogMesh.setMatrixAt(cLogs, _m); this.cargoLogMesh.setColorAt(cLogs++, _tmp);
+          } else if (kind === 'crate' && cCrates < 180) {
+            this.cargoCrateMesh.setMatrixAt(cCrates, _m); this.cargoCrateMesh.setColorAt(cCrates++, _tmp);
+          } else if (kind === 'bucket' && cBuckets < 160) {
+            // Preserve crisp warm oak staves & bright turquoise water top; lightly warm ale/milk
+            this.cargoBucketMesh.setMatrixAt(cBuckets, _m);
+            const bTint = u.cargo?.ale ? 0xffd6a0 : u.cargo?.milk ? 0xfaf7ef : 0xffffff;
+            this.cargoBucketMesh.setColorAt(cBuckets++, _tmp.set(bTint));
+          } else if (cSacks < 260) {
+            this.cargoSackMesh.setMatrixAt(cSacks, _m); this.cargoSackMesh.setColorAt(cSacks++, _tmp);
+          }
+        }
+
+        // 2) Job-specific citizen headwear synced with forward waist lean & head height
+        const lean = u.st === 1 ? 0.065 + 0.065 * Math.min(1.45, amp)
+          : u.st === 7 ? 0.22 + Math.abs(sw) * 0.06
+          : u.st === 4 ? -0.05
+          : u.st === 9 ? THREE.MathUtils.lerp(-0.18, 0.28, THREE.MathUtils.smoothstep(Math.pow(ph, 2.0), 0.0, 0.65))
+          : 0.0;
+        const headDy = 0.232; // offset above waist (0.275 -> 0.507)
+        const hFwd = Math.sin(lean) * headDy * sc;
+        const hY = yy + (0.275 + Math.cos(lean) * headDy) * sc + walkBob + breathBob;
+        _p.set(u.x + sf * hFwd, hY, u.z + cf * hFwd);
+        _q.setFromAxisAngle(_up, u.face);
+        if (Math.abs(lean) > 0.01) { _q2.setFromAxisAngle(_xAxis, lean); _q.multiply(_q2); }
+        const hs = hVar * 1.02;
+        _m.compose(_p, _q, _s.set(hs, hs, hs));
+
+        if (homeType && (homeType === 'farm' || homeType === 'orchard' || homeType === 'hopsfarm' || homeType === 'dairy' || homeType === 'pigfarm')) {
+          if (hStraw < 260) {
+            this.hatStrawMesh.setMatrixAt(hStraw, _m);
+            this.hatStrawMesh.setColorAt(hStraw++, _tmp.set(0xffffff));
+          }
+        } else if (homeType && (homeType === 'bakery' || homeType === 'mill' || homeType === 'pharmacy' || homeType === 'chapel' || homeType === 'church' || homeType === 'cathedral')) {
+          if (hCap < 220) {
+            this.hatCapMesh.setMatrixAt(hCap, _m);
+            this.hatCapMesh.setColorAt(hCap++, _tmp.set(homeType === 'cathedral' ? 0xe9d5ff : 0xfaf5eb));
+          }
+        } else if (
+          u.mode === 'build' || u.mode === 'extinguish' ||
+          homeType === 'market' || homeType === 'well' || homeType === 'inn' || homeType === 'brewery' ||
+          (!homeType && (u.id % 5 === 0 || u.id % 5 === 2))
+        ) {
+          if (hTurban < 320) {
+            this.hatTurbanMesh.setMatrixAt(hTurban, _m);
+            const tHex = u.mode === 'extinguish' ? 0xbae6fd : homeType === 'market' ? 0xf5cf76 : TURBAN_COLORS[Math.abs(u.id * 5) % TURBAN_COLORS.length];
+            this.hatTurbanMesh.setColorAt(hTurban++, _tmp.set(tHex));
+          }
+        }
+
+        // 3) Swinging iron work tool (axe / hammer / pick) for active builders, choppers, miners & smiths
+        const needsTool = (u.mode === 'build' && u.st === 2) ||
+          (u.mode === 'work' && u.st === 2 && homeType &&
+            ['woodcutter', 'quarry', 'ironmine', 'blacksmith', 'armourer', 'fletcher', 'poleturner'].includes(homeType));
+        if (needsTool && wTools < 260) {
+          const strike = THREE.MathUtils.smoothstep(Math.pow(ph, 2.2), 0.0, 0.72);
+          const swingAng = THREE.MathUtils.lerp(-1.15, 1.38, strike);
+          // Right hand sits on -X local side: world right = (-cf, +sf)
+          const rx = -cf * 0.145 * sc, rz = sf * 0.145 * sc;
+          const fOff = (0.09 + Math.sin(Math.max(0, strike) * Math.PI) * 0.12) * sc;
+          const ty = yy + (0.43 - strike * 0.12) * sc;
+          _p.set(u.x + rx + sf * fOff, ty, u.z + rz + cf * fOff);
+          _q.setFromAxisAngle(_up, u.face);
+          _q2.setFromAxisAngle(_xAxis, swingAng);
+          _q.multiply(_q2);
+          _m.compose(_p, _q, _s.set(hVar, hVar, hVar));
+          this.workToolMesh.setMatrixAt(wTools, _m);
+          this.workToolMesh.setColorAt(wTools++, _tmp.set(homeType === 'blacksmith' ? 0xffdfc4 : 0xffffff));
+        }
+      }
 
       if (def.horse) {
         _p.set(u.x, y, u.z);
+        _q.setFromAxisAngle(_up, u.face);
         _m.compose(_p, _q, _s.set(1.88, 1.88, 1.88));
         const hc = _c.set(0xffffff).lerp(tCol, def.armoredHorse ? 0.24 : 0.1);
         if (def.armoredHorse && warhorses < 140) {
           this.warhorseMesh.setMatrixAt(warhorses, _m);
           this.warhorseMesh.setColorAt(warhorses, hc);
-          (this.warhorseMesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).setXYZW(warhorses, u.phase % 1, 5, amp, fall);
+          (this.warhorseMesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).setXYZW(warhorses, ph, 5, amp, fall);
+          (this.warhorseMesh.geometry.getAttribute('aStyle') as THREE.InstancedBufferAttribute).setXYZW(warhorses, 0, 0.15, hitFlash * 0.6, seedHash);
           warhorses++;
         } else if (horses < 180) {
           this.horseMesh.setMatrixAt(horses, _m);
           this.horseMesh.setColorAt(horses, hc);
-          (this.horseMesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).setXYZW(horses, u.phase % 1, 5, amp, fall);
+          (this.horseMesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).setXYZW(horses, ph, 5, amp, fall);
+          (this.horseMesh.geometry.getAttribute('aStyle') as THREE.InstancedBufferAttribute).setXYZW(horses, 0, 0.35, hitFlash * 0.6, seedHash);
           horses++;
         }
       }
@@ -1732,16 +1968,31 @@ export class Engine {
       mesh.instanceMatrix.needsUpdate = true;
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
       (mesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).needsUpdate = true;
+      (mesh.geometry.getAttribute('aStyle') as THREE.InstancedBufferAttribute).needsUpdate = true;
     }
     this.horseMesh.count = horses; this.horseMesh.instanceMatrix.needsUpdate = true;
     if (this.horseMesh.instanceColor) this.horseMesh.instanceColor.needsUpdate = true;
     (this.horseMesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).needsUpdate = true;
+    (this.horseMesh.geometry.getAttribute('aStyle') as THREE.InstancedBufferAttribute).needsUpdate = true;
 
     this.warhorseMesh.count = warhorses; this.warhorseMesh.instanceMatrix.needsUpdate = true;
     if (this.warhorseMesh.instanceColor) this.warhorseMesh.instanceColor.needsUpdate = true;
     (this.warhorseMesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).needsUpdate = true;
+    (this.warhorseMesh.geometry.getAttribute('aStyle') as THREE.InstancedBufferAttribute).needsUpdate = true;
 
     this.unitShadows.count = shadows; this.unitShadows.instanceMatrix.needsUpdate = true;
+
+    for (const [im, cnt] of [
+      [this.cargoLogMesh, cLogs], [this.cargoSackMesh, cSacks],
+      [this.cargoCrateMesh, cCrates], [this.cargoBucketMesh, cBuckets],
+      [this.hatStrawMesh, hStraw], [this.hatCapMesh, hCap],
+      [this.hatTurbanMesh, hTurban], [this.workToolMesh, wTools],
+    ] as const) {
+      im.count = cnt;
+      im.instanceMatrix.needsUpdate = true;
+      if (im.instanceColor) im.instanceColor.needsUpdate = true;
+      im.visible = cnt > 0;
+    }
 
     this.teamDots.count = dots; this.teamDots.instanceMatrix.needsUpdate = true;
     if (this.teamDots.instanceColor) this.teamDots.instanceColor.needsUpdate = true;
@@ -1859,6 +2110,44 @@ export class Engine {
       const rx = this.tx + (r() - 0.5) * 32, rz = this.tz + (r() - 0.5) * 32;
       const ry = this.sim.groundY(rx, rz) + 0.3 + r() * 2.4;
       P.emit(rx, ry, rz, 0.9 + r() * 0.7, 0.05 + r() * 0.15, 0.3 + r() * 0.3, 3.2, 22, 1.8, 0.92, 0.81, 0.62, 0.12);
+    }
+    // Contextual living-human particles: hoof/sprint dust, forge sparks, woodchips, water splashes!
+    this.stepFxT -= dt;
+    if (this.stepFxT <= 0) {
+      this.stepFxT = 0.19;
+      let emitted = 0;
+      const cam = this.camera.position;
+      for (const u of this.sim.U.values()) {
+        if (emitted >= 10 || u.mode === 'dead') continue;
+        if ((u.x - cam.x) ** 2 + (u.z - cam.z) ** 2 > 2200) continue;
+        const def = UNITS[u.type];
+        const gy = this.sim.groundY(u.x, u.z);
+        if (u.st === 9 && r() < 0.75) {
+          // Sparkling turquoise water splash arc tossed onto fire!
+          const sf = Math.sin(u.face), cf = Math.cos(u.face);
+          P.emit(u.x + sf * 0.45, gy + 0.85, u.z + cf * 0.45, sf * (1.8 + r() * 0.9), 1.3 + r() * 0.5, cf * (1.8 + r() * 0.9), 0.52, 14, 0.6, 0.48, 0.86, 0.98, 0.86);
+          emitted++;
+        } else if (def.horse && u.mv > 0.2 && r() < 0.55) {
+          // Warm desert sand puff behind galloping hooves
+          P.emit(u.x + (r() - 0.5) * 0.3, gy + 0.12, u.z + (r() - 0.5) * 0.3, (r() - 0.5) * 0.4, 0.35 + r() * 0.25, (r() - 0.5) * 0.4, 0.72, 17, 1.4, 0.86, 0.74, 0.54, 0.34);
+          emitted++;
+        } else if (u.mv > 1.25 && r() < 0.35) {
+          // Tiny footstep dust under sprinting/fleeing citizens
+          P.emit(u.x, gy + 0.08, u.z, (r() - 0.5) * 0.25, 0.25, (r() - 0.5) * 0.25, 0.48, 11, 1.1, 0.88, 0.76, 0.56, 0.26);
+          emitted++;
+        } else if (u.st === 2 && (u.mode === 'build' || u.mode === 'work') && (u.phase % 1) > 0.55 && r() < 0.32) {
+          const sf = Math.sin(u.face), cf = Math.cos(u.face);
+          const ht = u.home ? this.sim.B.get(u.home)?.type : undefined;
+          if (ht === 'blacksmith' || ht === 'armourer') {
+            P.emit(u.x + sf * 0.45, gy + 0.8, u.z + cf * 0.45, (r() - 0.5) * 1.4, 1.2 + r() * 0.8, (r() - 0.5) * 1.4, 0.36, 9, -0.4, 1.0, 0.68, 0.20, 0.95);
+          } else if (ht === 'woodcutter') {
+            P.emit(u.x + sf * 0.45, gy + 0.75, u.z + cf * 0.45, (r() - 0.5) * 1.1, 0.9 + r() * 0.5, (r() - 0.5) * 1.1, 0.42, 8, 0.0, 0.74, 0.52, 0.28, 0.78);
+          } else {
+            P.emit(u.x + sf * 0.45, gy + 0.68, u.z + cf * 0.45, (r() - 0.5) * 0.8, 0.65 + r() * 0.4, (r() - 0.5) * 0.8, 0.52, 12, 0.9, 0.84, 0.77, 0.66, 0.42);
+          }
+          emitted++;
+        }
+      }
     }
     this.particles.update(dt);
   }
@@ -2162,6 +2451,8 @@ export class Engine {
     for (const o of [
       this.skyMesh, this.arrows, this.fireArrows, this.bolts, this.stones,
       this.firePots, this.unitShadows, this.teamDots, this.rings, this.selBox, this.birdMesh,
+      this.cargoLogMesh, this.cargoSackMesh, this.cargoCrateMesh, this.cargoBucketMesh,
+      this.hatStrawMesh, this.hatCapMesh, this.hatTurbanMesh, this.workToolMesh,
     ]) {
       if (o) { this.scene.remove(o); disposeMesh(o); }
     }

@@ -475,7 +475,7 @@ export const UNITS: Record<string, UDef> = {
     desc: 'تندرو و یورش‌گر؛ شکارچی کمانداران و منجنیق.', wage: 0.025,
   },
   knight: {
-    id: 'knight', name: 'شوالیه زرهی', icon: '⚜️', accent: '#facc15', body: 'lord', role: 'cav',
+    id: 'knight', name: 'شوالیه زرهی', icon: '⚜️', accent: '#facc15', body: 'swordsman', role: 'cav',
     cost: { gold: 125, weapons: 1, armor: 2 }, hp: 230, armor: 12, dmg: 26, range: 1.6, rate: 1.05, speed: 3.2,
     train: 12, siegeMul: 0.35, train_at: 'stables', horse: true, armoredHorse: true,
     desc: 'سواره سنگین‌زره؛ پادشاه میدان نبرد.', wage: 0.04,

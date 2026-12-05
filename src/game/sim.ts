@@ -17,7 +17,7 @@ export interface Building {
   queue: { type: string; t: number; total?: number }[];
   burn: number; pitchFire: number; door: number;
 }
-export type Mode = 'idle' | 'wander' | 'build' | 'work' | 'carry' | 'flee' | 'move' | 'attack' | 'dead';
+export type Mode = 'idle' | 'wander' | 'build' | 'work' | 'carry' | 'extinguish' | 'flee' | 'move' | 'attack' | 'dead';
 export interface Unit {
   id: number; type: string; team: number; x: number; z: number; hp: number; maxHp: number; face: number; mode: Mode;
   path: number[]; pi: number; home: number; cargo: Partial<Stock> | null; tgtU: number; tgtB: number;
@@ -25,6 +25,7 @@ export interface Unit {
   cd: number; scan: number; repath: number; wait: number;
   phase: number; deadT: number; st: number; mv: number; fleeT: number;
   sel?: boolean; armorBonus: number; kills: number; ladderCd: number; atkT: number;
+  hitT: number; socialT: number; socialU: number; lane: number;
 }
 export interface Team {
   id: number; name: string; human: boolean; color: number; res: Stock;
@@ -391,12 +392,16 @@ export class Sim {
   // ───────────────────────── units ─────────────────────────
   spawnUnit(type: string, team: number, x: number, z: number): Unit {
     const d = UNITS[type];
+    const id = this.nextId++;
+    // Deterministic personal walking lane offset (-0.18..+0.18) prevents single-file ghost stacks
+    const lane = (((id * 2654435761) >>> 0) % 1000 / 999 - 0.5) * 0.36;
     const u: Unit = {
-      id: this.nextId++, type, team, x, z, hp: d.hp, maxHp: d.hp, face: Math.random() * 6.28,
+      id, type, team, x, z, hp: d.hp, maxHp: d.hp, face: Math.random() * 6.28,
       mode: 'idle', path: [], pi: 0, home: 0, cargo: null, tgtU: 0, tgtB: 0,
       order: 'guard', stance: 'aggressive', ox: x, oz: z, cd: 0, scan: Math.random() * 0.5,
       repath: 0, wait: Math.random() * 3, phase: Math.random(), deadT: 0, st: 0, mv: 0,
       fleeT: 0, armorBonus: 0, kills: 0, ladderCd: 0, atkT: 0,
+      hitT: 0, socialT: 0, socialU: 0, lane,
     };
     this.U.set(u.id, u);
     return u;
@@ -418,15 +423,33 @@ export class Sim {
     const N = this.N;
     return b.door < 0 ? this.center(b) : { x: (b.door % N) + 0.5, z: Math.floor(b.door / N) + 0.5 };
   }
+  /** Smooth shortest-arc angular turn eliminating robotic 1-frame facing snaps. */
+  private turnToward(u: Unit, tx: number, tz: number, dt: number, rate = 11) {
+    const dx = tx - u.x, dz = tz - u.z;
+    if (dx * dx + dz * dz < 1e-6) return;
+    let df = Math.atan2(dx, dz) - u.face;
+    while (df > Math.PI) df -= 6.2831853;
+    while (df < -Math.PI) df += 6.2831853;
+    u.face += df * Math.min(1, dt * rate);
+  }
+  /** Admissible road-aware terrain movement cost (min = 1.0 on main roads so A* stays optimal). */
   costFn(team: number, wallClimb = false) {
     const tb = this.tb, occ = this.occ, B = this.B, now = this.time, rel = this.teams[team].rel;
+    const road = this.map.road, mt = this.map.t;
     return (i: number) => {
       if (tb[i]) return Infinity;
-      const id = occ[i]; if (!id) return 1;
-      const b = B.get(id); if (!b) return 1;
+      const id = occ[i];
+      if (!id) {
+        const rv = road[i];
+        if (rv > 70) return 1.0;
+        if (rv > 35) return 1.14;
+        const t = mt[i];
+        return t === T.Rock || t === T.Iron ? 1.38 : 1.28;
+      }
+      const b = B.get(id); if (!b) return 1.28;
       const k = BUILDINGS[b.type].kind;
-      if (k === 'trap' || k === 'pitch') return b.pitchFire > 0 ? 12 : 1.05;
-      if (b.team === team || rel[b.team] === 'ally') return k === 'gate' || k === 'bridge' || k === 'stairs' ? 1.1 : Infinity;
+      if (k === 'trap' || k === 'pitch') return b.pitchFire > 0 ? 12 : 1.2;
+      if (b.team === team || rel[b.team] === 'ally') return k === 'gate' || k === 'bridge' || k === 'stairs' ? 1.12 : Infinity;
       if (rel[b.team] !== 'war') return Infinity;
       if (k === 'wall' && (b.ladderUntil > now || wallClimb)) return 2.4;
       return k === 'wall' ? 28 : k === 'gate' || k === 'bridge' ? 15 : k === 'moat' ? 11 : 55;
@@ -453,7 +476,17 @@ export class Sim {
   follow(u: Unit, dt: number, speedMul = 1): 'arrived' | 'moving' | 'blocked' {
     u.mv = 0;
     if (u.pi >= u.path.length) return 'arrived';
-    const N = this.N, ti = u.path[u.pi], tx = (ti % N) + 0.5, tz = Math.floor(ti / N) + 0.5;
+    const N = this.N;
+    // Smooth corner-rounding lookahead: skip current waypoint slightly early if the next tile is clear
+    if (u.pi + 1 < u.path.length) {
+      const ci = u.path[u.pi], ni = u.path[u.pi + 1];
+      const cd = Math.hypot((ci % N) + 0.5 - u.x, Math.floor(ci / N) + 0.5 - u.z);
+      if (cd < 0.42 && !this.tb[ni] && !this.occ[ni] && !this.occ[ci]) {
+        u.pi++;
+      }
+    }
+    const ti = u.path[u.pi];
+    let tx = (ti % N) + 0.5, tz = Math.floor(ti / N) + 0.5;
     const bid = this.occ[ti], def = UNITS[u.type];
     let passable = false;
     if (bid) {
@@ -471,19 +504,57 @@ export class Sim {
           else { u.path = []; u.pi = 0; return 'blocked'; }
         }
       }
+    } else if (u.pi + 1 < u.path.length && def.role !== 'siege') {
+      // Subtle perpendicular lane offset in open tiles so walking crowds spread organically
+      const ni = u.path[u.pi + 1];
+      const pdx = (ni % N) - (ti % N), pdz = Math.floor(ni / N) - Math.floor(ti / N);
+      const pl = Math.hypot(pdx, pdz) || 1;
+      const ox = (-pdz / pl) * u.lane, oz = (pdx / pl) * u.lane;
+      const lx = Math.floor(tx + ox), lz = Math.floor(tz + oz);
+      if (this.map.inb(lx, lz) && !this.tb[lz * N + lx] && !this.occ[lz * N + lx]) {
+        tx += ox; tz += oz;
+      }
     }
     const dx = tx - u.x, dz = tz - u.z, dist = Math.hypot(dx, dz);
-    const onRoad = this.map.road[ti] > 70 ? 1.12 : 1.0;
-    const step = def.speed * speedMul * onRoad * dt * (bid && passable ? 0.72 : 1);
-    if (dist <= step) { u.x = tx; u.z = tz; u.pi++; }
-    else { u.x += (dx / dist) * step; u.z += (dz / dist) * step; }
+    const rv = this.map.road[ti];
+    const onRoad = rv > 70 ? 1.22 : rv > 35 ? 1.10 : 1.0;
+    const effMul = speedMul * onRoad * (bid && passable ? 0.74 : 1);
+    const step = def.speed * effMul * dt;
+    let nx = u.x, nz = u.z;
+    if (dist <= step) { nx = tx; nz = tz; u.pi++; }
+    else { nx += (dx / dist) * step; nz += (dz / dist) * step; }
+
+    // Light local Boids separation while moving (prevents ghost stacking without causing bottleneck jitter)
+    if (!bid && def.role !== 'siege') {
+      const sepR = def.horse ? 0.62 : 0.48;
+      const near = this.findUnits(nx, nz, sepR, (o) => o.id !== u.id && UNITS[o.type].role !== 'siege');
+      if (near.length) {
+        let sx = 0, sz = 0;
+        const lim = Math.min(near.length, 4);
+        for (let k = 0; k < lim; k++) {
+          const o = near[k];
+          const rx = nx - o.x, rz = nz - o.z, rd = Math.hypot(rx, rz) || 0.01;
+          const push = (sepR - rd) / sepR;
+          sx += (rx / rd) * push; sz += (rz / rd) * push;
+        }
+        const candX = nx + sx * Math.min(0.14, dt * 1.15);
+        const candZ = nz + sz * Math.min(0.14, dt * 1.15);
+        const ix = Math.floor(candX), iz = Math.floor(candZ);
+        if (this.map.inb(ix, iz) && !this.tb[iz * N + ix] && !this.occ[iz * N + ix]) {
+          nx = candX; nz = candZ;
+        }
+      }
+    }
+
+    u.x = nx; u.z = nz;
     if (dist > 0.001) {
       let df = Math.atan2(dx, dz) - u.face;
-      while (df > Math.PI) df -= 6.283;
-      while (df < -Math.PI) df += 6.283;
-      u.face += df * Math.min(1, dt * 11);
+      while (df > Math.PI) df -= 6.2831853;
+      while (df < -Math.PI) df += 6.2831853;
+      u.face += df * Math.min(1, dt * 10.5);
     }
-    u.mv = 1;
+    // Store continuous movement intensity so GPU stride length, lean & cadence match actual speed!
+    u.mv = Math.max(0.45, Math.min(1.45, effMul));
     return u.pi >= u.path.length ? 'arrived' : 'moving';
   }
 
@@ -493,6 +564,7 @@ export class Sim {
     const effArmor = Math.max(0, (def.armor + u.armorBonus) * (1 - pierce));
     const dealt = Math.max(0.6, dmg * (1 - effArmor / (effArmor + 14)));
     u.hp -= dealt;
+    u.hitT = 0.22;
     if (u.team === 0 && this.alertCd <= 0 && (byTeam >= 0 || by)) {
       this.alertCd = 8;
       this.emit({ type: 'alert', x: u.x, z: u.z });
@@ -532,9 +604,15 @@ export class Sim {
     }
   }
   nearestEnemy(u: Unit, r: number): Unit | null {
-    let best: Unit | null = null, bd = 1e9;
+    let best: Unit | null = null, bs = 1e9;
     const l = this.findUnits(u.x, u.z, r, (o) => this.hostile(u.team, o.team));
-    for (const o of l) { const d = (o.x - u.x) ** 2 + (o.z - u.z) ** 2; if (d < bd) { bd = d; best = o; } }
+    for (const o of l) {
+      const d = Math.hypot(o.x - u.x, o.z - u.z);
+      // Mild focus-fire preference toward wounded enemies within close reach
+      const hpBias = (o.hp / Math.max(1, o.maxHp)) * 1.15;
+      const sc = d + hpBias;
+      if (sc < bs) { bs = sc; best = o; }
+    }
     return best;
   }
   nearestEnemyBuilding(u: Unit, r: number, prefer?: (b: Building) => number): Building | null {
@@ -848,27 +926,76 @@ export class Sim {
 
   updateUnit(u: Unit, dt: number) {
     const def = UNITS[u.type];
-    if (u.mode === 'dead') { u.deadT += dt; u.st = 3; if (u.deadT > 26) this.U.delete(u.id); return; }
+    if (u.mode === 'dead') { u.deadT += dt; u.st = 3; u.hitT = 0; if (u.deadT > 26) this.U.delete(u.id); return; }
     u.cd -= dt; u.scan -= dt; u.repath -= dt; u.ladderCd -= dt;
     if (u.atkT > 0) u.atkT = Math.max(0, u.atkT - dt);
+    if (u.hitT > 0) u.hitT = Math.max(0, u.hitT - dt);
+    if (u.socialT > 0) { u.socialT = Math.max(0, u.socialT - dt); if (u.socialT <= 0) u.socialU = 0; }
     if (def.role === 'civil') this.updateCivil(u, dt);
     else this.updateSoldier(u, dt, def);
 
     const moving = u.mv > 0;
     if (def.horse) u.st = 5;
     else if (u.mode === 'attack' && !moving) u.st = def.role === 'ranged' ? 6 : 2;
-    else if (moving) u.st = u.cargo ? 4 : 1;
+    else if (u.mode === 'extinguish' && !moving) u.st = 9;
+    else if (moving) u.st = (u.cargo || u.mode === 'extinguish') ? 4 : 1;
     else if (u.mode === 'build') u.st = 2;
     else if (u.mode === 'work' && u.wait < 0) {
       const ht = this.B.get(u.home)?.type;
-      u.st = ht === 'farm' || ht === 'hopsfarm' || ht === 'orchard' ? 7 : 2;
-    } else u.st = 0;
-    u.phase += dt * (moving ? def.speed * 0.48 : u.st === 2 || u.st === 7 ? 1.05 : u.st === 6 ? 0.65 : 0.34);
+      u.st = ht === 'farm' || ht === 'hopsfarm' || ht === 'orchard' || ht === 'dairy' ? 7 : 2;
+    } else if (u.socialT > 0) u.st = 8;
+    else u.st = 0;
+
+    const moveRate = def.speed * Math.max(0.55, u.mv) * 0.46;
+    u.phase += dt * (
+      moving ? moveRate
+        : u.st === 9 ? 1.25
+        : u.st === 2 || u.st === 7 ? 1.05
+        : u.st === 8 ? 0.62
+        : u.st === 6 ? 0.68
+        : 0.34
+    );
   }
 
   campfireOf(team: number): Building | undefined {
     for (const b of this.B.values()) if (b.team === team && b.type === 'campfire' && b.prog >= 1) return b;
     return undefined;
+  }
+
+  /** Pick a scenic daily-routine destination for idle citizens based on time-of-day. */
+  private pickAmbientSpot(team: number, kb: Building): { x: number; z: number } {
+    const isNight = this.tod < 0.24 || this.tod > 0.76;
+    const spots: { x: number; z: number; w: number }[] = [];
+    const cf = this.campfireOf(team);
+    if (cf) { const c = this.center(cf); spots.push({ x: c.x, z: c.z, w: isNight ? 5 : 2 }); }
+    const kp = this.doorPos(kb);
+    spots.push({ x: kp.x, z: kp.z, w: 1 });
+
+    for (const b of this.B.values()) {
+      if (b.team !== team || b.prog < 1) continue;
+      let w = 0;
+      if (isNight) {
+        if (b.type === 'inn') w = 4;
+        else if (b.type === 'hovel') w = 1;
+      } else {
+        if (b.type === 'market') w = 4;
+        else if (b.type === 'well') w = 3;
+        else if (b.type === 'garden' || b.type === 'statue' || b.type === 'maypole') w = 3;
+        else if (b.type === 'chapel' || b.type === 'church' || b.type === 'cathedral' || b.type === 'shrine') w = 2;
+        else if (b.type === 'inn') w = 2;
+      }
+      if (w > 0) {
+        const dp = this.doorPos(b);
+        spots.push({ x: dp.x, z: dp.z, w });
+      }
+    }
+    let tot = 0;
+    for (const s of spots) tot += s.w;
+    let r = Math.random() * tot;
+    let pick = spots[0];
+    for (const s of spots) { r -= s.w; if (r <= 0) { pick = s; break; } }
+    const a = Math.random() * 6.2831853, d = 1.0 + Math.random() * 2.4;
+    return { x: pick.x + Math.cos(a) * d, z: pick.z + Math.sin(a) * d };
   }
 
   updateCivil(u: Unit, dt: number) {
@@ -877,38 +1004,120 @@ export class Sim {
     if (u.scan <= 0) {
       u.scan = 0.7;
       if (u.mode !== 'flee' && this.findUnits(u.x, u.z, 5.2, (o) => this.hostile(u.team, o.team) && UNITS[o.type].role !== 'civil').length) {
-        u.mode = 'flee'; u.fleeT = 7;
+        u.mode = 'flee'; u.fleeT = 7; u.socialT = 0; u.socialU = 0;
         if (kb) { const p = this.doorPos(kb); this.goTo(u, p.x, p.z); }
+      } else if ((!u.home || this.B.get(u.home)?.type === 'well') && (u.mode === 'idle' || u.mode === 'wander' || (u.mode === 'work' && this.B.get(u.home)?.type === 'well')) && !u.cargo) {
+        // Bucket-brigade reflex: idle citizens & well keepers rush to put out active arson fires!
+        let bestFire: Building | null = null, bd = 22;
+        for (const fb of this.B.values()) {
+          if (fb.team !== u.team || fb.prog < 1 || fb.burn <= 1) continue;
+          const d = this.rectDist(fb, u.x, u.z);
+          if (d < bd) {
+            let assigned = 0;
+            for (const o of this.U.values()) if (o.mode === 'extinguish' && o.tgtB === fb.id) assigned++;
+            if (assigned < 2) { bd = d; bestFire = fb; }
+          }
+        }
+        if (bestFire) {
+          u.mode = 'extinguish'; u.tgtB = bestFire.id; u.socialT = 0; u.socialU = 0;
+          this.goToBuilding(u, bestFire);
+        }
       }
     }
     switch (u.mode) {
       case 'flee': {
         u.fleeT -= dt;
-        const r = this.follow(u, dt, 1.5);
+        const r = this.follow(u, dt, 1.48);
         if (r !== 'moving' || u.fleeT <= 0) { u.mode = u.home ? 'work' : 'idle'; u.path = []; u.wait = 1; }
+        break;
+      }
+      case 'extinguish': {
+        const b = this.B.get(u.tgtB);
+        if (!b || b.prog < 1 || b.burn <= 1) {
+          u.mode = u.home ? 'work' : 'idle'; u.tgtB = 0; u.path = []; u.wait = 1.2;
+          break;
+        }
+        if (this.rectDist(b, u.x, u.z) <= 1.85) {
+          u.path = []; u.mv = 0;
+          const c = this.center(b);
+          this.turnToward(u, c.x, c.z, dt, 10);
+          // Bucket splash actively cools arson flames!
+          b.burn = Math.max(0, b.burn - dt * 2.4);
+          if (b.burn <= 1) {
+            b.burn = b.hp < b.maxHp * 0.38 ? 1 : 0;
+            if (u.team === 0) {
+              this.emit({ type: 'float', x: c.x, z: c.z, text: 'آتش مهار شد', color: '#7dd3fc' });
+            }
+            u.mode = u.home ? 'work' : 'idle'; u.tgtB = 0; u.wait = 1.5;
+          }
+        } else if (u.pi >= u.path.length || u.repath <= 0) {
+          if (!this.goToBuilding(u, b)) u.repath = 1.5;
+        } else {
+          this.follow(u, dt, 1.38);
+        }
         break;
       }
       case 'idle': case 'wander': {
         u.wait -= dt;
         if (u.mode === 'wander') {
-          const r = this.follow(u, dt, 0.58);
-          if (r !== 'moving') { u.mode = 'idle'; u.wait = 3.5 + Math.random() * 6; }
-        } else if (u.wait <= 0 && kb) {
-          const cf = this.campfireOf(u.team);
-          const anchor = cf ? this.center(cf) : this.doorPos(kb);
-          const a = Math.random() * 6.28, d = 1.2 + Math.random() * 2.6;
-          if (this.goTo(u, anchor.x + Math.cos(a) * d, anchor.z + Math.sin(a) * d, undefined, 500)) u.mode = 'wander';
-          else u.wait = 3;
+          const r = this.follow(u, dt, 0.62);
+          if (r !== 'moving') { u.mode = 'idle'; u.wait = 3.2 + Math.random() * 5.2; }
         } else {
-          // Gentle crowd separation so idle townsfolk around the campfire never clip inside each other
-          const near = this.findUnits(u.x, u.z, 0.44, (o) => o.id !== u.id && o.mode === 'idle');
+          // If actively chatting with a neighbor or greeting the King, turn smoothly toward them!
+          if (u.socialT > 0 && u.socialU) {
+            const partner = this.U.get(u.socialU);
+            if (partner && partner.mode !== 'dead' && Math.hypot(partner.x - u.x, partner.z - u.z) < 5.5) {
+              this.turnToward(u, partner.x, partner.z, dt, 7.5);
+            } else {
+              u.socialT = 0; u.socialU = 0;
+            }
+          } else if (u.wait <= 0 && kb) {
+            // Check if the King is strolling right nearby -> pause & salute warmly!
+            const nearKing = this.findUnits(u.x, u.z, 4.0, (o) => o.team === u.team && o.type === 'king')[0];
+            if (nearKing && Math.random() < 0.72) {
+              u.socialT = 2.6 + Math.random() * 1.4;
+              u.socialU = nearKing.id;
+              u.wait = u.socialT + 1.4;
+            } else {
+              // Check for a nearby idle citizen to share a brief animated conversation!
+              const buddy = this.findUnits(
+                u.x, u.z, 2.2,
+                (o) => o.id !== u.id && o.team === u.team && o.type === 'peasant' && o.mode === 'idle' && o.socialT <= 0,
+              )[0];
+              if (buddy && Math.random() < 0.42) {
+                const dur = 3.2 + Math.random() * 2.4;
+                u.socialT = dur; u.socialU = buddy.id; u.wait = dur + 1.6;
+                buddy.socialT = dur; buddy.socialU = u.id; buddy.wait = dur + 1.8;
+              } else {
+                // Stroll to a time-of-day scenic city landmark (market, well, garden, chapel, inn, campfire)
+                const spot = this.pickAmbientSpot(u.team, kb);
+                if (this.goTo(u, spot.x, spot.z, undefined, 700)) u.mode = 'wander';
+                else u.wait = 2.8;
+              }
+            }
+          } else if (u.socialT <= 0) {
+            // Even while resting, casually face the campfire flame if standing right next to it
+            const cf = this.campfireOf(u.team);
+            if (cf) {
+              const cc = this.center(cf);
+              if (Math.hypot(cc.x - u.x, cc.z - u.z) < 3.6) this.turnToward(u, cc.x, cc.z, dt, 2.8);
+            }
+            // Instant respectful turn & wave when King passes very close!
+            if (u.scan > 0.62) {
+              const kingClose = this.findUnits(u.x, u.z, 3.2, (o) => o.team === u.team && o.type === 'king')[0];
+              if (kingClose) { u.socialT = 2.4; u.socialU = kingClose.id; }
+            }
+          }
+
+          // Gentle crowd separation so idle townsfolk never clip inside each other
+          const near = this.findUnits(u.x, u.z, 0.50, (o) => o.id !== u.id && o.mode === 'idle');
           if (near.length) {
             let sx = 0, sz = 0;
             for (const o of near) {
               const dx = u.x - o.x, dz = u.z - o.z, d = Math.hypot(dx, dz) || 0.01;
-              sx += (dx / d) * (0.44 - d); sz += (dz / d) * (0.44 - d);
+              sx += (dx / d) * (0.50 - d); sz += (dz / d) * (0.50 - d);
             }
-            const nx = u.x + sx * dt * 1.9, nz = u.z + sz * dt * 1.9;
+            const nx = u.x + sx * dt * 2.0, nz = u.z + sz * dt * 2.0;
             const ix = Math.floor(nx), iz = Math.floor(nz);
             if (this.map.inb(ix, iz) && !this.tb[iz * this.N + ix] && !this.occ[iz * this.N + ix]) {
               u.x = nx; u.z = nz;
@@ -920,20 +1129,75 @@ export class Sim {
       case 'build': {
         const b = this.B.get(u.tgtB);
         if (!b || b.prog >= 1) { u.mode = 'idle'; u.tgtB = 0; u.wait = 0; break; }
-        if (this.rectDist(b, u.x, u.z) <= 1.5) {
+        if (this.rectDist(b, u.x, u.z) <= 1.55) {
           b.builders++; u.path = []; u.mv = 0;
-          const c = this.center(b); u.face = Math.atan2(c.x - u.x, c.z - u.z);
+          const c = this.center(b);
+          this.turnToward(u, c.x, c.z, dt, 10);
         } else if (u.pi >= u.path.length || u.repath <= 0) {
           if (!this.goToBuilding(u, b)) u.repath = 2;
-        } else this.follow(u, dt);
+        } else this.follow(u, dt, 1.08);
         break;
       }
       case 'work': {
         const b = this.B.get(u.home);
         if (!b || b.prog < 1) { u.home = 0; u.mode = 'idle'; break; }
-        if (this.rectDist(b, u.x, u.z) <= 1.5) {
-          b.present++; u.path = []; u.wait = -1;
-          const c = this.center(b); u.face = Math.atan2(c.x - u.x, c.z - u.z);
+        const c = this.center(b);
+        const atHut = this.rectDist(b, u.x, u.z) <= 1.75;
+        // Woodcutters actually walk out to chop their assigned living tree (while keeping throughput intact!)
+        if (b.type === 'woodcutter' && b.site >= 0) {
+          const tr = this.map.trees[b.site];
+          if (tr && tr.wood > 0 && Math.hypot(tr.x - c.x, tr.z - c.z) < 12.5) {
+            const dTree = Math.hypot(tr.x - u.x, tr.z - u.z);
+            const chopPhase = b.cyc > 0 && b.cyc < (BUILDINGS.woodcutter.recipe!.time * 0.72);
+            if (chopPhase) {
+              if (dTree <= 1.45) {
+                b.present++; u.path = []; u.wait = -1;
+                this.turnToward(u, tr.x, tr.z, dt, 9.5);
+                break;
+              }
+              // Count present while commuting short distance so economy speed never drops!
+              if (dTree < 9.5) b.present++;
+              if (u.pi >= u.path.length || u.repath <= 0) {
+                u.wait = 0;
+                if (!this.goTo(u, tr.x, tr.z, (x, z) => Math.hypot(x + 0.5 - tr.x, z + 0.5 - tr.z) <= 1.35, 900)) {
+                  u.repath = 2;
+                  if (atHut) { b.present++; u.wait = -1; this.turnToward(u, c.x, c.z, dt, 9); }
+                }
+              } else this.follow(u, dt, 1.0);
+              break;
+            }
+          }
+        }
+        if (atHut) {
+          b.present++;
+          // Farmers/orchard/hops workers gently tend around the perimeter instead of freezing in one spot
+          if (b.type === 'farm' || b.type === 'orchard' || b.type === 'hopsfarm' || b.type === 'dairy') {
+            if (u.pi < u.path.length) {
+              this.follow(u, dt, 0.55);
+              u.wait = 0;
+            } else {
+              u.wait = -1;
+              this.turnToward(u, c.x, c.z, dt, 7.5);
+              if (u.scan <= 0.02 && Math.random() < 0.28) {
+                const r = this.rect(b);
+                const side = Math.floor(Math.random() * 4);
+                const fx = side === 0 ? r.x0 - 0.5 : side === 1 ? r.x1 + 0.5 : r.x0 + 0.5 + Math.random() * (r.x1 - r.x0 - 1);
+                const fz = side === 2 ? r.z0 - 0.5 : side === 3 ? r.z1 + 0.5 : r.z0 + 0.5 + Math.random() * (r.z1 - r.z0 - 1);
+                const ix = Math.floor(fx), iz = Math.floor(fz);
+                if (this.map.inb(ix, iz) && !this.tb[iz * this.N + ix] && !this.occ[iz * this.N + ix]) {
+                  this.goTo(u, fx, fz, undefined, 220);
+                }
+              }
+            }
+          } else {
+            u.path = []; u.wait = -1;
+            // Quarry & iron miners face their real deposit vein when visible!
+            if ((b.type === 'quarry' || b.type === 'ironmine') && b.site >= 0) {
+              this.turnToward(u, (b.site % this.N) + 0.5, Math.floor(b.site / this.N) + 0.5, dt, 9);
+            } else {
+              this.turnToward(u, c.x, c.z, dt, 9);
+            }
+          }
         } else if (u.pi >= u.path.length || u.repath <= 0) {
           u.wait = 0; if (!this.goToBuilding(u, b)) u.repath = 2;
         } else this.follow(u, dt);
@@ -943,7 +1207,7 @@ export class Sim {
         let s = this.B.get(u.tgtB);
         if (!s || s.prog < 1) { s = this.nearestStore(u.team, u.cargo || {}, u) || undefined; u.tgtB = s ? s.id : 0; u.path = []; }
         if (!s) { u.cargo = null; u.mode = 'work'; break; }
-        if (this.rectDist(s, u.x, u.z) <= 1.55) {
+        if (this.rectDist(s, u.x, u.z) <= 1.6) {
           this.deposit(u.team, u.cargo || {}, s.x + 0.5, s.z + 0.5);
           u.cargo = null; u.tgtB = 0; u.mode = u.home ? 'work' : 'idle'; u.path = [];
         } else if (u.pi >= u.path.length || u.repath <= 0) {
@@ -951,7 +1215,7 @@ export class Sim {
             u.repath = 2;
             if (u.path.length === 0) { this.deposit(u.team, u.cargo || {}, u.x, u.z); u.cargo = null; u.mode = 'work'; }
           }
-        } else this.follow(u, dt);
+        } else this.follow(u, dt, 1.0);
         break;
       }
       default: u.mode = 'idle';
@@ -995,7 +1259,25 @@ export class Sim {
       const reach = def.range + (tu ? 0.25 : 0.6);
       const canFire = tgtPos.d <= reach && !(def.minRange && tgtPos.d < def.minRange);
       if (canFire && def.dmg > 0) {
-        u.mode = 'attack'; u.path = []; u.face = Math.atan2(tgtPos.x - u.x, tgtPos.z - u.z);
+        u.mode = 'attack'; u.socialT = 0; u.socialU = 0;
+        // Tactical ranged micro-spacing: un-walled aggressive archers step back if melee rushes point-blank
+        if (
+          def.role === 'ranged' && tu && u.stance === 'aggressive' && u.cd > 0.42 &&
+          tgtPos.d < 1.85 && UNITS[tu.type].role !== 'ranged' &&
+          !this.occ[Math.floor(u.z) * this.N + Math.floor(u.x)]
+        ) {
+          const adx = u.x - tu.x, adz = u.z - tu.z, al = Math.hypot(adx, adz) || 1;
+          const step = def.speed * 0.72 * dt;
+          const kx = u.x + (adx / al) * step, kz = u.z + (adz / al) * step;
+          const ix = Math.floor(kx), iz = Math.floor(kz);
+          if (this.map.inb(ix, iz) && !this.tb[iz * this.N + ix] && !this.occ[iz * this.N + ix]) {
+            u.x = kx; u.z = kz; u.mv = 0.72;
+            this.turnToward(u, tgtPos.x, tgtPos.z, dt, 12);
+            return;
+          }
+        }
+        u.path = [];
+        this.turnToward(u, tgtPos.x, tgtPos.z, dt, 13);
         if (u.cd <= 0) {
           u.cd = def.rate * (0.9 + Math.random() * 0.2);
           u.atkT = 0.45;
@@ -1036,20 +1318,33 @@ export class Sim {
       this.goTo(u, u.ox, u.oz); u.repath = 3;
     }
     if (u.pi < u.path.length) {
-      this.follow(u, dt);
-    } else if (def.role !== 'siege') {
-      // Soft friendly separation so idle squads form clean readable formations
-      const near = this.findUnits(u.x, u.z, 0.46, (o) => o.id !== u.id && UNITS[o.type].role !== 'civil');
-      if (near.length) {
-        let sx = 0, sz = 0;
-        for (const o of near) {
-          const dx = u.x - o.x, dz = u.z - o.z, d = Math.hypot(dx, dz) || 0.01;
-          sx += (dx / d) * (0.46 - d); sz += (dz / d) * (0.46 - d);
+      const r = this.follow(u, dt, u.type === 'king' ? 0.80 : 0.92);
+      // CRITICAL FIX: reset mode back to 'idle' once a patrolling guard or strolling King arrives!
+      if (r !== 'moving') { u.mode = 'idle'; u.path = []; u.pi = 0; }
+    } else {
+      if (u.mode === 'move') u.mode = 'idle';
+      if (def.role !== 'siege') {
+        // Royal guard crisp salute when Sultan Farhad Shah strolls close!
+        if (u.type !== 'king' && u.socialT <= 0 && u.scan <= 0.02) {
+          const kingClose = this.findUnits(u.x, u.z, 3.6, (o) => o.team === u.team && o.type === 'king')[0];
+          if (kingClose && Math.random() < 0.45) { u.socialT = 2.2; u.socialU = kingClose.id; }
+        } else if (u.socialT > 0 && u.socialU) {
+          const p = this.U.get(u.socialU);
+          if (p && p.mode !== 'dead') this.turnToward(u, p.x, p.z, dt, 8);
         }
-        const nx = u.x + sx * dt * 2.2, nz = u.z + sz * dt * 2.2;
-        const ix = Math.floor(nx), iz = Math.floor(nz);
-        if (this.map.inb(ix, iz) && !this.tb[iz * this.N + ix] && !this.occ[iz * this.N + ix]) {
-          u.x = nx; u.z = nz;
+        // Soft friendly separation so idle squads form clean readable formations
+        const near = this.findUnits(u.x, u.z, 0.52, (o) => o.id !== u.id && UNITS[o.type].role !== 'civil');
+        if (near.length) {
+          let sx = 0, sz = 0;
+          for (const o of near) {
+            const dx = u.x - o.x, dz = u.z - o.z, d = Math.hypot(dx, dz) || 0.01;
+            sx += (dx / d) * (0.52 - d); sz += (dz / d) * (0.52 - d);
+          }
+          const nx = u.x + sx * dt * 2.2, nz = u.z + sz * dt * 2.2;
+          const ix = Math.floor(nx), iz = Math.floor(nz);
+          if (this.map.inb(ix, iz) && !this.tb[iz * this.N + ix] && !this.occ[iz * this.N + ix]) {
+            u.x = nx; u.z = nz;
+          }
         }
       }
     }
@@ -1235,7 +1530,7 @@ export class Sim {
   assignJobs(team: number) {
     const idle: Unit[] = [];
     for (const u of this.U.values()) {
-      if (u.team === team && u.type === 'peasant' && u.mode !== 'dead' && !u.home && u.mode !== 'build' && u.mode !== 'flee' && !u.cargo) {
+      if (u.team === team && u.type === 'peasant' && u.mode !== 'dead' && !u.home && u.mode !== 'build' && u.mode !== 'flee' && u.mode !== 'extinguish' && !u.cargo) {
         idle.push(u);
       }
     }
@@ -1561,6 +1856,9 @@ export class Sim {
     }
     for (const u of o.units as Unit[]) if (UNITS[u.type]) {
       u.path = []; u.pi = 0; u.mv = 0; u.stance = u.stance || 'aggressive'; u.atkT = 0;
+      u.hitT = 0; u.socialT = 0; u.socialU = 0;
+      u.lane = Number.isFinite(u.lane) ? u.lane : (((u.id * 2654435761) >>> 0) % 1000 / 999 - 0.5) * 0.36;
+      if (u.mode === 'extinguish') u.mode = 'idle';
       s.U.set(u.id, u);
     }
     for (const t of s.teams) s.calcStats(t.id);
