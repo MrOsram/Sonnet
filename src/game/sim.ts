@@ -272,8 +272,8 @@ export class Sim {
     fert /= w * d;
     const cx = x + w / 2, cz = z + d / 2, rc = def.recipe?.site;
     if (rc === 'trees' && !m.trees.some((tr) => tr.wood > 0 && Math.hypot(tr.x - cx, tr.z - cz) < 12.5)) return { ok: false, reason: 'درختی در شعاع ۱۲ نیست' };
-    if (rc === 'rock' && !this.findDeposit(cx, cz, T.Rock, 5.5 + w / 2)) return { ok: false, reason: 'کنار صخره سنگی بسازید' };
-    if (rc === 'iron' && !this.findDeposit(cx, cz, T.Iron, 5.5 + w / 2)) return { ok: false, reason: 'کنار رگه آهن بسازید' };
+    if (rc === 'rock' && this.findDeposit(cx, cz, T.Rock, 5.5 + w / 2) < 0) return { ok: false, reason: 'کنار صخره سنگی بسازید' };
+    if (rc === 'iron' && this.findDeposit(cx, cz, T.Iron, 5.5 + w / 2) < 0) return { ok: false, reason: 'کنار رگه آهن بسازید' };
     if (rc === 'fertile' && fert < 0.5) return { ok: false, reason: 'روی زمین سبز/واحه بسازید' };
     return { ok: true };
   }
@@ -895,6 +895,21 @@ export class Sim {
           const a = Math.random() * 6.28, d = 1.2 + Math.random() * 2.6;
           if (this.goTo(u, anchor.x + Math.cos(a) * d, anchor.z + Math.sin(a) * d, undefined, 500)) u.mode = 'wander';
           else u.wait = 3;
+        } else {
+          // Gentle crowd separation so idle townsfolk around the campfire never clip inside each other
+          const near = this.findUnits(u.x, u.z, 0.44, (o) => o.id !== u.id && o.mode === 'idle');
+          if (near.length) {
+            let sx = 0, sz = 0;
+            for (const o of near) {
+              const dx = u.x - o.x, dz = u.z - o.z, d = Math.hypot(dx, dz) || 0.01;
+              sx += (dx / d) * (0.44 - d); sz += (dz / d) * (0.44 - d);
+            }
+            const nx = u.x + sx * dt * 1.9, nz = u.z + sz * dt * 1.9;
+            const ix = Math.floor(nx), iz = Math.floor(nz);
+            if (this.map.inb(ix, iz) && !this.tb[iz * this.N + ix] && !this.occ[iz * this.N + ix]) {
+              u.x = nx; u.z = nz;
+            }
+          }
         }
         break;
       }

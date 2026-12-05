@@ -1,5 +1,5 @@
-// LaLaMoz Crusader service worker v2: offline-ready static shell + cache-first 3D assets.
-const CACHE = 'lalamoz-crusader-v6';
+// LaLaMoz Crusader service worker: offline-ready static shell + cache-first 3D assets.
+const CACHE = 'lalamoz-crusader-v7';
 const CORE = ['./', './index.html', './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -28,7 +28,7 @@ self.addEventListener('fetch', (e) => {
           caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
         }
         return res;
-      })),
+      }).catch(() => new Response('', { status: 503, statusText: 'Offline' }))),
     );
   } else {
     e.respondWith(

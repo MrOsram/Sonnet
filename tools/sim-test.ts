@@ -3,7 +3,8 @@
 import { Sim } from '../src/game/sim';
 import { aiHook, autoKingdomHook, diplomacy, diplomacyTick, executeKingdomAction, getKingdomSnapshot } from '../src/game/ai';
 import { isAcceptingVeto, KingBrain } from '../src/game/brain';
-import { BUILDINGS, RES, UNITS } from '../src/game/data';
+import { BUILDINGS, RES, T, UNITS } from '../src/game/data';
+import { PathFinder } from '../src/game/path';
 import { migrate, pack, unpack } from '../src/game/save';
 
 function assert(cond: unknown, msg: string) {
@@ -350,4 +351,71 @@ console.log(`✓ siege & keep destruction OK (${Object.keys(BUILDINGS).length} b
     globalThis.fetch = origFetch;
   }
   console.log('✓ Suite 8: Veto acceptance (offline + ZWNJ + live API + false-VETOED override + hybrid live->offline overturn) ALL OK');
+
+  // 9. Regression suite for quarry/ironmine deposit check, PathFinder wrap/bounds/tie-break,
+  //    King/patrol ox/oz anchor retention, legacy emoji sanitization, and zero-leak HTTP errors.
+  const depSim = Sim.create({ seed: 7777, size: 76, enemies: 0, diff: 1 });
+  depSim.teams[0].res.wood = 999; depSim.teams[0].res.stone = 999; depSim.teams[0].res.gold = 9999;
+  const kp9 = depSim.keepOf(0)!;
+  // Find a flat dry tile far from any rock or iron deposit inside territory
+  let testedEmptyRock = false, testedEmptyIron = false;
+  for (let z = kp9.z - 8; z <= kp9.z + 8 && (!testedEmptyRock || !testedEmptyIron); z++) {
+    for (let x = kp9.x - 8; x <= kp9.x + 8; x++) {
+      if (!testedEmptyRock && depSim.findDeposit(x + 1.5, z + 1.5, T.Rock, 7.0) < 0) {
+        const ck = depSim.canPlace(0, 'quarry', x, z, 0, true);
+        if (ck.reason === 'کنار صخره سنگی بسازید') testedEmptyRock = true;
+        else assert(!ck.ok, `quarry must NEVER be allowed on empty sand at (${x},${z}) with no rock`);
+      }
+      if (!testedEmptyIron && depSim.findDeposit(x + 1, z + 1, T.Iron, 6.5) < 0) {
+        const ck = depSim.canPlace(0, 'ironmine', x, z, 0, true);
+        if (ck.reason === 'کنار رگه آهن بسازید') testedEmptyIron = true;
+        else assert(!ck.ok, `ironmine must NEVER be allowed on empty sand at (${x},${z}) with no iron`);
+      }
+    }
+  }
+  assert(testedEmptyRock && testedEmptyIron, '9a must reject quarry/ironmine when findDeposit returns -1');
+
+  // (9b) PathFinder bounds guard, uint32 stamp wrap-around, and no diagonal corner cutting
+  const pf = new PathFinder(12);
+  assert(pf.find(-1, 0, 5, 5, () => 1, (x, z) => x === 5 && z === 5) === null, '9b out-of-bounds start returns null');
+  pf.cur = 0xfffffffe;
+  const wallIdx = new Set([2 * 12 + 1, 1 * 12 + 2]);
+  const path9 = pf.find(1, 1, 2, 2, (i) => (wallIdx.has(i) ? Infinity : 1), (x, z) => x === 2 && z === 2);
+  assert(path9 !== null && path9.length > 1, '9b must wrap stamp cleanly and refuse diagonal corner cut');
+
+  // (9c) Parade updates king & soldier ox/oz anchors so soldiers aren't yanked back to spawn
+  const king9 = [...depSim.U.values()].find((u) => u.type === 'king' && u.team === 0)!;
+  king9.ox = 2; king9.oz = 2;
+  const pr = executeKingdomAction(depSim, { type: 'parade' });
+  assert(pr.ok, '9c parade should succeed');
+  assert(Math.hypot(king9.ox - (kp9.x + 2), king9.oz - (kp9.z + 4.7)) < 2.5, '9c king ox/oz anchor must update on parade');
+
+  // (9d) Legacy chat history emoji stripping + no model ID in HTTP lastError
+  const bSan = new KingBrain({ aiEnabled: true, endpoint: 'https://mock.local', apiKey: 'k', model: 'secret/model-name-xyz' });
+  bSan.fromJSON({
+    messages: [{ id: 'old-1', role: 'king', text: '👑 درود بر شما! ⚔️', time: 0 }],
+    respect: 250,
+  });
+  assert(bSan.messages[0].text === 'درود بر شما!', `9d emoji strip failed: "${bSan.messages[0].text}"`);
+  assert(bSan.respect === 100, '9d respect must clamp to 100');
+  const origFetch9 = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => ({ ok: false, status: 503, headers: { get: () => null } })) as unknown as typeof fetch;
+    await bSan.sendPlayerMessage('گزارش قلمرو', snap8, 300);
+    assert(bSan.lastError === 'HTTP 503', `9d lastError must not leak model name, got "${bSan.lastError}"`);
+  } finally {
+    globalThis.fetch = origFetch9;
+  }
+
+  // (9e) Multi-seed deterministic solo fortress check (no transient wall-blueprint loss!)
+  const seedWalls: string[] = [];
+  for (const seed of [3030, 5151, 8282]) {
+    const ms = Sim.create({ seed, size: 76, enemies: 0, diff: 1 });
+    ms.hooks.push(autoKingdomHook, aiHook);
+    for (let i = 0; i < 4200; i++) ms.step(0.1);
+    const walls = [...ms.B.values()].filter((b) => ['wall', 'gate', 'tower', 'stairs'].includes(BUILDINGS[b.type].kind)).length;
+    seedWalls.push(`${seed}:${walls}`);
+    assert(walls >= 20, `9e seed ${seed} should build >=20 fortress segments reliably (got ${walls})`);
+  }
+  console.log(`✓ Suite 9: Deposit guard, PathFinder wrap/corner, King/parade anchors, sanitize/privacy & 3-seed fortress OK (${seedWalls.join(', ')})`);
 })().catch((e) => { console.error(e); process.exit(1); });

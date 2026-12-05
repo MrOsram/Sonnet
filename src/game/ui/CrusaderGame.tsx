@@ -105,15 +105,52 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
           <p className="text-xs sm:text-sm text-amber-300/80 mt-1">
             قلمرو زنده خورشید • پادشاه هوش مصنوعی
           </p>
-          <div className="w-64 sm:w-80 h-1.5 rounded-full bg-white/10 overflow-hidden mt-6">
-            <div
-              className="h-full rounded-full transition-all duration-200 bg-gradient-to-l from-amber-300 via-amber-400 to-amber-600"
-              style={{ width: `${Math.max(6, Math.round((ui?.loadP ?? 0.05) * 100))}%` }}
-            />
+          {ui?.bootError ? (
+            <div className="mt-6 max-w-sm rounded-2xl border border-rose-400/35 bg-rose-950/45 p-4 text-center shadow-xl">
+              <p className="text-xs leading-6 text-rose-100">{ui.bootError}</p>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-amber-400/90 hover:bg-amber-300 px-4 py-2 text-xs font-bold text-[#1b1106] cursor-pointer transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>تلاش مجدد</span>
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="w-64 sm:w-80 h-1.5 rounded-full bg-white/10 overflow-hidden mt-6">
+                <div
+                  className="h-full rounded-full transition-all duration-200 bg-gradient-to-l from-amber-300 via-amber-400 to-amber-600"
+                  style={{ width: `${Math.max(6, Math.round((ui?.loadP ?? 0.05) * 100))}%` }}
+                />
+              </div>
+              <p className="text-[11.5px] text-stone-400 mt-2.5">
+                {ui?.loadLabel || 'در حال آماده‌سازی سرزمین...'}
+              </p>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* ── Graceful WebGL Context-Lost Recovery Banner ── */}
+      {ui?.phase === 'playing' && ui.contextLost && (
+        <div className="absolute inset-0 z-40 flex flex-col items-center justify-center bg-black/75 backdrop-blur-sm p-6 text-center">
+          <div className="max-w-sm rounded-2xl border border-amber-400/40 bg-[#1a120a]/95 p-5 shadow-2xl">
+            <Crown className="w-7 h-7 text-amber-300 mx-auto mb-2 animate-pulse" />
+            <h2 className="text-sm font-bold text-amber-100">در حال بازیابی گرافیک سه‌بعدی...</h2>
+            <p className="text-[11.5px] leading-6 text-stone-300 mt-1.5">
+              پردازنده گرافیکی موقتاً متوقف شد. شبیه‌سازی حفظ شده و به‌طور خودکار بازیابی می‌شود.
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="mt-3.5 inline-flex items-center gap-1.5 rounded-xl border border-amber-300/45 bg-amber-500/20 hover:bg-amber-500/30 px-3.5 py-1.5 text-xs font-semibold text-amber-100 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>بازآوری صفحه</span>
+            </button>
           </div>
-          <p className="text-[11.5px] text-stone-400 mt-2.5">
-            {ui?.loadLabel || 'در حال آماده‌سازی سرزمین...'}
-          </p>
         </div>
       )}
 

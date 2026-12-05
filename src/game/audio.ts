@@ -2,16 +2,23 @@
 // Warm desert wind + optional modal medieval desert oud/pad ambience + tactile combat/build/economy SFX.
 export class Sfx {
   ctx: AudioContext | null = null;
-  master!: GainNode;
+  master: GainNode | null = null;
   wind: GainNode | null = null;
   pad: GainNode | null = null;
   vol = 0.6;
   music = true;
   last = new Map<string, number>();
   private melodyTimer: number | null = null;
+  private sources: AudioScheduledSourceNode[] = [];
+  private onVis: (() => void) | null = null;
 
   init() {
-    if (this.ctx) { void this.ctx.resume(); return; }
+    if (this.ctx) {
+      if (this.ctx.state === 'suspended' && (typeof document === 'undefined' || !document.hidden)) {
+        void this.ctx.resume().catch(() => {});
+      }
+      return;
+    }
     try {
       const C = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new C();
@@ -52,10 +59,25 @@ export class Sfx {
       const dg = this.ctx.createGain(); dg.gain.value = 0.35;
       drone.connect(dg); dg.connect(this.pad); drone.start();
 
+      this.sources = [src, lfo, drone];
+
+      // Auto-suspend when tab goes to background so mobile batteries & ears are respected
+      if (typeof document !== 'undefined') {
+        this.onVis = () => {
+          if (!this.ctx) return;
+          if (document.hidden) {
+            if (this.ctx.state === 'running') void this.ctx.suspend().catch(() => {});
+          } else if (this.ctx.state === 'suspended') {
+            void this.ctx.resume().catch(() => {});
+          }
+        };
+        document.addEventListener('visibilitychange', this.onVis);
+      }
+
       // Occasional soft oud-like desert notes (Hijaz scale on A: A Bb C# D E F G)
       const scale = [220, 233.08, 277.18, 293.66, 329.63, 349.23, 392, 440];
       const pluck = () => {
-        if (!this.ctx || !this.music || this.vol <= 0 || this.ctx.state !== 'running') return;
+        if (!this.ctx || !this.pad || !this.music || this.vol <= 0 || this.ctx.state !== 'running') return;
         const now = this.ctx.currentTime;
         const note = scale[Math.floor(Math.random() * scale.length)];
         const o = this.ctx.createOscillator(), g = this.ctx.createGain();
@@ -65,7 +87,7 @@ export class Sfx {
         g.gain.setValueAtTime(0.0001, now);
         g.gain.linearRampToValueAtTime(0.32, now + 0.025);
         g.gain.exponentialRampToValueAtTime(0.0001, now + 2.2);
-        o.connect(g); g.connect(this.pad!);
+        o.connect(g); g.connect(this.pad);
         o.start(now); o.stop(now + 2.3);
       };
       this.melodyTimer = window.setInterval(() => {
@@ -73,42 +95,75 @@ export class Sfx {
       }, 2600);
     } catch {
       this.ctx = null;
+      this.master = null;
     }
   }
 
   dispose() {
     if (this.melodyTimer !== null) { clearInterval(this.melodyTimer); this.melodyTimer = null; }
+    if (this.onVis && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVis);
+      this.onVis = null;
+    }
+    for (const s of this.sources) {
+      try { s.stop(); } catch { /* already stopped */ }
+      try { s.disconnect(); } catch { /* ignore */ }
+    }
+    this.sources.length = 0;
+    try { this.wind?.disconnect(); } catch { /* ignore */ }
+    try { this.pad?.disconnect(); } catch { /* ignore */ }
+    try { this.master?.disconnect(); } catch { /* ignore */ }
+    if (this.ctx) {
+      const c = this.ctx;
+      this.ctx = null;
+      void c.close().catch(() => {});
+    }
+    this.master = null;
+    this.wind = null;
+    this.pad = null;
+    this.last.clear();
   }
 
-  setVolume(v: number) { this.vol = v; if (this.master) this.master.gain.value = v; }
+  setVolume(v: number) {
+    this.vol = Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0.45));
+    if (this.master && this.ctx) {
+      this.master.gain.setTargetAtTime(this.vol, this.ctx.currentTime, 0.025);
+    }
+  }
   setMusic(on: boolean) {
-    this.music = on;
-    if (this.wind) this.wind.gain.value = on ? 0.16 : 0;
-    if (this.pad) this.pad.gain.value = on ? 0.05 : 0;
+    this.music = !!on;
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    if (this.wind) this.wind.gain.setTargetAtTime(this.music ? 0.16 : 0, now, 0.04);
+    if (this.pad) this.pad.gain.setTargetAtTime(this.music ? 0.05 : 0, now, 0.04);
   }
 
   private tone(freq: number, dur: number, type: OscillatorType, gain: number, slide = 0, delay = 0) {
-    const c = this.ctx!, t0 = c.currentTime + delay;
+    const c = this.ctx, m = this.master;
+    if (!c || !m || c.state !== 'running') return;
+    const t0 = c.currentTime + delay;
     const o = c.createOscillator(), g = c.createGain();
     o.type = type; o.frequency.setValueAtTime(freq, t0);
     if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(20, freq + slide), t0 + dur);
     g.gain.setValueAtTime(gain, t0);
     g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    o.connect(g); g.connect(this.master);
+    o.connect(g); g.connect(m);
     o.start(t0); o.stop(t0 + dur);
   }
 
   private noise(dur: number, gain: number, freq: number, q = 1) {
-    const c = this.ctx!, n = Math.max(1, Math.floor(c.sampleRate * dur));
+    const c = this.ctx, m = this.master;
+    if (!c || !m || c.state !== 'running') return;
+    const n = Math.max(1, Math.floor(c.sampleRate * dur));
     const buf = c.createBuffer(1, n, c.sampleRate), d = buf.getChannelData(0);
     for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
     const s = c.createBufferSource(), f = c.createBiquadFilter(), g = c.createGain();
     s.buffer = buf; f.type = 'bandpass'; f.frequency.value = freq; f.Q.value = q; g.gain.value = gain;
-    s.connect(f); f.connect(g); g.connect(this.master); s.start();
+    s.connect(f); f.connect(g); g.connect(m); s.start();
   }
 
   play(name: string, near = 1) {
-    if (!this.ctx || this.vol <= 0) return;
+    if (!this.ctx || this.ctx.state !== 'running' || this.vol <= 0) return;
     const now = this.ctx.currentTime, lastT = this.last.get(name) || 0;
     const gap = name === 'hit' ? 0.07 : name === 'shot' ? 0.09 : name === 'fire' ? 0.14 : 0.03;
     if (now - lastT < gap) return;

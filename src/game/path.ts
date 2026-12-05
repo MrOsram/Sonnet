@@ -29,10 +29,17 @@ export class PathFinder {
   }
   /** Returns tile indices from the step after start up to the end; the closest reachable tile if the goal can't be reached. */
   find(sx: number, sz: number, gx: number, gz: number, cost: (i: number) => number, reached: (x: number, z: number) => boolean, maxNodes = 7000): number[] | null {
-    const n = this.n; this.cur++; const cur = this.cur; this.heap.length = 0;
+    const n = this.n;
+    if (sx < 0 || sz < 0 || sx >= n || sz >= n) return null;
+    if (this.cur >= 0xfffffffe) {
+      this.stamp.fill(0);
+      this.closed.fill(0);
+      this.cur = 0;
+    }
+    this.cur++; const cur = this.cur; this.heap.length = 0;
     const si = sz * n + sx; this.g[si] = 0; this.f[si] = 0; this.parent[si] = -1; this.stamp[si] = cur; this.push(si);
     let best = si, bestH = Infinity, expanded = 0, found = -1;
-    const hh = (x: number, z: number) => { const dx = Math.abs(x - gx), dz = Math.abs(z - gz); return (dx + dz) + (1.414 - 2) * Math.min(dx, dz); };
+    const hh = (x: number, z: number) => { const dx = Math.abs(x - gx), dz = Math.abs(z - gz); return (dx + dz) + (1.41421356 - 2) * Math.min(dx, dz); };
     while (this.heap.length) {
       const i = this.pop(); if (this.closed[i] === cur) continue; this.closed[i] = cur;
       const x = i % n, z = (i / n) | 0;
@@ -45,9 +52,10 @@ export class PathFinder {
         const j = nz * n + nx; if (this.closed[j] === cur) continue;
         const cj = cost(j); if (!isFinite(cj)) continue;
         if (dx && dz) { if (!isFinite(cost(z * n + nx)) || !isFinite(cost(nz * n + x))) continue; }
-        const ng = this.g[i] + cj * (dx && dz ? 1.414 : 1);
+        const ng = this.g[i] + cj * (dx && dz ? 1.41421356 : 1);
         if (this.stamp[j] !== cur || ng < this.g[j]) {
-          this.stamp[j] = cur; this.g[j] = ng; this.f[j] = ng + hh(nx, nz); this.parent[j] = i; this.push(j);
+          // Slight tie-breaker toward smaller h cuts open-map expansions and avoids staircase paths
+          this.stamp[j] = cur; this.g[j] = ng; this.f[j] = ng + hh(nx, nz) * 1.001; this.parent[j] = i; this.push(j);
         }
       }
     }

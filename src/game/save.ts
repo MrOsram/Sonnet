@@ -41,13 +41,25 @@ export const DEFAULT_SETTINGS: Settings = {
   aiEndpoint: DEFAULT_COARENA_URL,
 };
 
+let cachedDbPromise: Promise<IDBDatabase> | null = null;
+
 function open(): Promise<IDBDatabase> {
-  return new Promise((res, rej) => {
+  if (cachedDbPromise) return cachedDbPromise;
+  cachedDbPromise = new Promise((res, rej) => {
     const r = indexedDB.open(DB, 1);
-    r.onupgradeneeded = () => { r.result.createObjectStore(STORE); };
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
+    r.onupgradeneeded = () => {
+      if (!r.result.objectStoreNames.contains(STORE)) r.result.createObjectStore(STORE);
+    };
+    r.onsuccess = () => {
+      const db = r.result;
+      db.onversionchange = () => { db.close(); cachedDbPromise = null; };
+      db.onclose = () => { cachedDbPromise = null; };
+      res(db);
+    };
+    r.onerror = () => { cachedDbPromise = null; rej(r.error); };
+    r.onblocked = () => { cachedDbPromise = null; rej(new Error('دسترسی به حافظه مرورگر مسدود است')); };
   });
+  return cachedDbPromise;
 }
 async function tx<T>(mode: IDBTransactionMode, f: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
   const db = await open();
@@ -55,6 +67,7 @@ async function tx<T>(mode: IDBTransactionMode, f: (s: IDBObjectStore) => IDBRequ
     const t = db.transaction(STORE, mode), q = f(t.objectStore(STORE));
     q.onsuccess = () => res(q.result);
     q.onerror = () => rej(q.error);
+    t.onabort = () => rej(t.error || new Error('تراکنش ذخیره لغو شد'));
   });
 }
 function checksum(s: string) {
@@ -117,9 +130,17 @@ export async function saveSlot(id: string, sim: Sim, name?: string) {
     seed: sim.map.seed,
     size: sim.N,
   };
-  await tx('readwrite', (s) => s.put({ info, text }, id + '.tmp'));
-  await tx('readwrite', (s) => s.put({ info, text }, id));
-  await tx('readwrite', (s) => s.delete(id + '.tmp'));
+  // Single atomic IndexedDB readwrite transaction (all-or-nothing durability)
+  const db = await open();
+  await new Promise<void>((res, rej) => {
+    const t = db.transaction(STORE, 'readwrite');
+    const st = t.objectStore(STORE);
+    st.put({ info, text }, id);
+    st.delete(id + '.tmp');
+    t.oncomplete = () => res();
+    t.onerror = () => rej(t.error);
+    t.onabort = () => rej(t.error || new Error('ذخیره‌سازی لغو شد'));
+  });
 }
 
 export async function loadSlot(id: string): Promise<Sim> {
@@ -153,7 +174,34 @@ export function downloadSave(sim: Sim) {
 export function loadSettings(): Settings {
   try {
     const raw = JSON.parse(localStorage.getItem('lc-settings-v5') || '{}');
-    return { ...DEFAULT_SETTINGS, ...raw };
+    if (!raw || typeof raw !== 'object') return { ...DEFAULT_SETTINGS };
+    const quality = raw.quality === 'low' || raw.quality === 'medium' || raw.quality === 'high'
+      ? raw.quality
+      : DEFAULT_SETTINGS.quality;
+    const todMode: TodMode = raw.todMode === 'auto' || raw.todMode === 'day' || raw.todMode === 'golden' || raw.todMode === 'night'
+      ? raw.todMode
+      : DEFAULT_SETTINGS.todMode;
+    const volume = typeof raw.volume === 'number' && Number.isFinite(raw.volume)
+      ? Math.max(0, Math.min(1, raw.volume))
+      : DEFAULT_SETTINGS.volume;
+    const nonEmpty = (v: unknown, fb: string) => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : fb);
+    const bool = (v: unknown, fb: boolean) => (typeof v === 'boolean' ? v : fb);
+    return {
+      quality,
+      volume,
+      music: bool(raw.music, DEFAULT_SETTINGS.music),
+      autosave: bool(raw.autosave, DEFAULT_SETTINGS.autosave),
+      edgeScroll: bool(raw.edgeScroll, DEFAULT_SETTINGS.edgeScroll),
+      todMode,
+      showTips: bool(raw.showTips, DEFAULT_SETTINGS.showTips),
+      showFloats: bool(raw.showFloats, DEFAULT_SETTINGS.showFloats),
+      showBubbles: bool(raw.showBubbles, DEFAULT_SETTINGS.showBubbles),
+      autoOrbit: bool(raw.autoOrbit, DEFAULT_SETTINGS.autoOrbit),
+      aiEnabled: bool(raw.aiEnabled, DEFAULT_SETTINGS.aiEnabled),
+      aiModel: nonEmpty(raw.aiModel, DEFAULT_SETTINGS.aiModel),
+      aiKey: nonEmpty(raw.aiKey, DEFAULT_SETTINGS.aiKey),
+      aiEndpoint: nonEmpty(raw.aiEndpoint, DEFAULT_SETTINGS.aiEndpoint),
+    };
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
