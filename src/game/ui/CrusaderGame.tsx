@@ -1,11 +1,35 @@
 import React, { useEffect, useRef, useState } from 'react';
+import {
+  Brain,
+  Castle,
+  ChevronDown,
+  ChevronUp,
+  Coins,
+  Crown,
+  Eye,
+  EyeOff,
+  Film,
+  LogOut,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  MoreHorizontal,
+  Music,
+  Pause,
+  Play,
+  RotateCcw,
+  Save,
+  Smartphone,
+  Smile,
+  Sprout,
+  Users,
+} from 'lucide-react';
 import { Controller } from '../controller';
 import type { UIState } from '../controller';
 import {
   DEFAULT_COARENA_KEY,
   DEFAULT_COARENA_MODEL,
   DEFAULT_COARENA_URL,
-  FALLBACK_MODELS,
 } from '../brain';
 import {
   enterFullscreenLandscape,
@@ -64,7 +88,7 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
       {/* ── Full-bleed 3D WebGL Living Kingdom Canvas ── */}
       <div ref={hostRef} className="absolute inset-0 w-full h-full cursor-grab active:cursor-grabbing" />
 
-      {/* ── Loading Overlay (fast 2.6 MB solid pak.gz unpack) ── */}
+      {/* ── Loading Overlay ── */}
       {(!ui || ui.phase === 'loading') && (
         <div
           className="absolute inset-0 z-50 flex flex-col items-center justify-center p-6 text-center"
@@ -72,8 +96,8 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
             background: 'radial-gradient(circle at 50% 35%, #2b1d10 0%, #140d07 65%, #0a0603 100%)',
           }}
         >
-          <div className="w-16 h-16 rounded-2xl flex items-center justify-center text-4xl mb-4 border border-amber-400/45 bg-amber-500/12 shadow-[0_0_40px_rgba(245,196,81,0.22)]">
-            👑
+          <div className="w-16 h-16 rounded-2xl flex items-center justify-center mb-4 border border-amber-400/45 bg-amber-500/12 shadow-[0_0_40px_rgba(245,196,81,0.22)]">
+            <Crown className="w-8 h-8 text-amber-300" />
           </div>
           <h1 className="text-2xl sm:text-3xl font-extrabold text-amber-100 tracking-tight">
             LaLaMoz Crusader
@@ -99,15 +123,16 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
           type="button"
           onClick={() => c?.toggleHud()}
           title="نمایش دکمه‌ها (H)"
-          className="fixed top-3 left-3 z-20 w-9 h-9 rounded-full flex items-center justify-center text-sm
-            bg-black/25 hover:bg-black/65 text-white/45 hover:text-amber-200 border border-white/10 transition cursor-pointer"
+          aria-label="نمایش دکمه‌ها"
+          className="fixed top-3 left-3 z-20 w-9 h-9 rounded-full flex items-center justify-center
+            bg-black/25 hover:bg-black/65 text-white/55 hover:text-amber-200 border border-white/10 transition cursor-pointer"
           style={{ marginTop: 'env(safe-area-inset-top, 0px)', marginLeft: 'env(safe-area-inset-left, 0px)' }}
         >
-          👁
+          <Eye className="w-4 h-4" />
         </button>
       )}
 
-      {/* ── ULTRA-MINIMAL TOP-LEFT VIEWER CONTROLS (3 subtle translucent icons, hidden inside Royal Audience) ── */}
+      {/* ── ULTRA-MINIMAL TOP-LEFT VIEWER CONTROLS ── */}
       {ui?.phase === 'playing' && !ui.hideHud && !ui.chatOpen && (
         <div
           className="fixed top-3 left-3 z-20 flex items-center gap-1.5"
@@ -117,44 +142,47 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
             type="button"
             onClick={() => setMenuOpen((v) => !v)}
             title="تنظیمات و کنترل تماشا"
-            className={`w-9 h-9 rounded-xl flex items-center justify-center text-base backdrop-blur-md border transition cursor-pointer ${
+            aria-label="تنظیمات و کنترل تماشا"
+            className={`w-9 h-9 rounded-xl flex items-center justify-center backdrop-blur-md border transition cursor-pointer ${
               menuOpen
                 ? 'bg-amber-500/25 border-amber-300/60 text-amber-100'
                 : 'bg-black/38 hover:bg-black/60 border-white/15 text-stone-200/85 hover:text-white'
             }`}
           >
-            •••
+            <MoreHorizontal className="w-4 h-4" />
           </button>
 
           <button
             type="button"
             onClick={toggleFs}
             title={fs ? 'خروج از تمام‌صفحه' : 'تمام‌صفحه واقعی (حذف نوار مرورگر)'}
-            className={`w-9 h-9 rounded-xl flex items-center justify-center text-sm backdrop-blur-md border transition cursor-pointer ${
+            aria-label={fs ? 'خروج از تمام‌صفحه' : 'تمام‌صفحه واقعی'}
+            className={`w-9 h-9 rounded-xl flex items-center justify-center backdrop-blur-md border transition cursor-pointer ${
               fs
                 ? 'bg-amber-500/20 border-amber-300/45 text-amber-200'
                 : 'bg-black/38 hover:bg-black/60 border-white/15 text-stone-200/85 hover:text-white'
             }`}
           >
-            {fs ? '🗗' : '⛶'}
+            {fs ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
 
           <button
             type="button"
             onClick={() => c?.toggleAutoOrbit()}
             title={ui.settings.autoOrbit ? 'چرخش سینمایی فعال (O)' : 'چرخش سینمایی خاموش (O)'}
-            className={`w-9 h-9 rounded-xl flex items-center justify-center text-sm backdrop-blur-md border transition cursor-pointer ${
+            aria-label="چرخش سینمایی"
+            className={`w-9 h-9 rounded-xl flex items-center justify-center backdrop-blur-md border transition cursor-pointer ${
               ui.settings.autoOrbit
                 ? 'bg-amber-500/22 border-amber-300/50 text-amber-200'
                 : 'bg-black/38 hover:bg-black/60 border-white/15 text-stone-300/75 hover:text-white'
             }`}
           >
-            🎬
+            <Film className="w-4 h-4" />
           </button>
         </div>
       )}
 
-      {/* ── Collapsible Minimalist Settings Popover (never blocks play!) ── */}
+      {/* ── Collapsible Minimalist Settings Popover ── */}
       {ui?.phase === 'playing' && !ui.hideHud && !ui.chatOpen && menuOpen && (
         <>
           <div className="fixed inset-0 z-20" onClick={() => setMenuOpen(false)} />
@@ -184,13 +212,14 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
                 <button
                   type="button"
                   onClick={() => c?.togglePause()}
-                  className={`py-1.5 rounded-lg border text-[11px] cursor-pointer transition ${
+                  className={`py-1.5 rounded-lg border text-[11px] cursor-pointer transition inline-flex items-center justify-center gap-1 ${
                     ui.paused
                       ? 'bg-amber-400/25 border-amber-300/60 text-amber-100 font-bold'
                       : 'bg-white/5 border-white/10 text-stone-300 hover:bg-white/12'
                   }`}
                 >
-                  {ui.paused ? '▶ ادامه' : '⏸ مکث'}
+                  {ui.paused ? <Play className="w-3 h-3 fill-current" /> : <Pause className="w-3 h-3" />}
+                  <span>{ui.paused ? 'ادامه' : 'مکث'}</span>
                 </button>
                 {[1, 2, 4].map((sp) => (
                   <button
@@ -282,69 +311,78 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
               <button
                 type="button"
                 onClick={() => c?.setSettings({ showBubbles: !ui.settings.showBubbles })}
-                className={`py-1.5 px-2 rounded-lg border cursor-pointer transition ${
+                className={`py-1.5 px-2 rounded-lg border cursor-pointer transition inline-flex items-center justify-center gap-1.5 ${
                   ui.settings.showBubbles
                     ? 'bg-amber-400/18 border-amber-400/40 text-amber-100'
                     : 'bg-white/5 border-white/10 text-stone-400'
                 }`}
               >
-                💬 حباب گفتگو
+                <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                <span>حباب گفتگو</span>
               </button>
               <button
                 type="button"
                 onClick={() => c?.setSettings({ music: !ui.settings.music })}
-                className={`py-1.5 px-2 rounded-lg border cursor-pointer transition ${
+                className={`py-1.5 px-2 rounded-lg border cursor-pointer transition inline-flex items-center justify-center gap-1.5 ${
                   ui.settings.music
                     ? 'bg-amber-400/18 border-amber-400/40 text-amber-100'
                     : 'bg-white/5 border-white/10 text-stone-400'
                 }`}
               >
-                🎵 نوای صحرا
+                <Music className="w-3.5 h-3.5 shrink-0" />
+                <span>نوای صحرا</span>
               </button>
               <button
                 type="button"
                 onClick={() => { c?.focusCenter(true); setMenuOpen(false); }}
-                className="py-1.5 px-2 rounded-lg border bg-white/5 hover:bg-white/12 border-white/10 text-stone-200 cursor-pointer transition"
+                className="py-1.5 px-2 rounded-lg border bg-white/5 hover:bg-white/12 border-white/10 text-stone-200 cursor-pointer transition inline-flex items-center justify-center gap-1.5"
               >
-                🏰 مرکز قلعه
+                <Castle className="w-3.5 h-3.5 shrink-0 text-amber-300/90" />
+                <span>مرکز قلعه</span>
               </button>
               <button
                 type="button"
                 onClick={() => { c?.focusKing(); setMenuOpen(false); }}
-                className="py-1.5 px-2 rounded-lg border bg-white/5 hover:bg-white/12 border-white/10 text-stone-200 cursor-pointer transition"
+                className="py-1.5 px-2 rounded-lg border bg-white/5 hover:bg-white/12 border-white/10 text-stone-200 cursor-pointer transition inline-flex items-center justify-center gap-1.5"
               >
-                👑 یافتن شاه
+                <Crown className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+                <span>یافتن شاه</span>
               </button>
               <button
                 type="button"
                 onClick={() => { c?.toggleHud(); setMenuOpen(false); }}
-                className="py-1.5 px-2 rounded-lg border bg-white/5 hover:bg-white/12 border-white/10 text-stone-200 cursor-pointer transition"
+                className="py-1.5 px-2 rounded-lg border bg-white/5 hover:bg-white/12 border-white/10 text-stone-200 cursor-pointer transition inline-flex items-center justify-center gap-1.5"
               >
-                🎞 مخفی HUD (H)
+                <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                <span>مخفی HUD (H)</span>
               </button>
               <button
                 type="button"
                 onClick={() => { c?.manualSave(); setMenuOpen(false); }}
-                className="py-1.5 px-2 rounded-lg border bg-white/5 hover:bg-white/12 border-white/10 text-stone-200 cursor-pointer transition"
+                className="py-1.5 px-2 rounded-lg border bg-white/5 hover:bg-white/12 border-white/10 text-stone-200 cursor-pointer transition inline-flex items-center justify-center gap-1.5"
               >
-                💾 ذخیره الآن
+                <Save className="w-3.5 h-3.5 shrink-0 text-emerald-300/90" />
+                <span>ذخیره الآن</span>
               </button>
             </div>
 
-            {/* Coarena AI Brain Settings (collapsible) */}
+            {/* AI Brain Settings (collapsible, no model/provider branding exposed) */}
             <div className="pt-2 border-t border-white/10">
               <button
                 type="button"
                 onClick={() => setShowAiCfg((v) => !v)}
                 className="w-full flex items-center justify-between text-[11px] text-amber-200/90 hover:text-amber-100 cursor-pointer py-0.5"
               >
-                <span>🧠 مغز هوش مصنوعی پادشاه (Coarena)</span>
-                <span className="text-[10px]">{showAiCfg ? '▲' : '▼'}</span>
+                <span className="inline-flex items-center gap-1.5">
+                  <Brain className="w-3.5 h-3.5 text-amber-300" />
+                  <span>تنظیمات هوش مصنوعی پادشاه</span>
+                </span>
+                {showAiCfg ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
               </button>
               {showAiCfg && (
                 <div className="mt-2 space-y-2 text-[10.5px]">
                   <label className="flex items-center justify-between text-stone-300 cursor-pointer">
-                    <span>اتصال به API زنده</span>
+                    <span>پاسخگویی هوشمند آنلاین</span>
                     <input
                       type="checkbox"
                       checked={ui.settings.aiEnabled}
@@ -352,39 +390,9 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
                       className="accent-amber-400"
                     />
                   </label>
-                  <div>
-                    <div className="text-stone-400 mb-0.5">مدل</div>
-                    <select
-                      value={ui.settings.aiModel}
-                      onChange={(e) => c?.setSettings({ aiModel: e.target.value })}
-                      dir="ltr"
-                      className="w-full bg-black/50 border border-white/15 rounded-lg px-2 py-1 text-stone-100 text-[10.5px]"
-                    >
-                      {FALLBACK_MODELS.map((m) => (
-                        <option key={m} value={m}>{m}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <div className="text-stone-400 mb-0.5">کلید API</div>
-                    <input
-                      type="password"
-                      dir="ltr"
-                      value={ui.settings.aiKey}
-                      onChange={(e) => c?.setSettings({ aiKey: e.target.value })}
-                      className="w-full bg-black/50 border border-white/15 rounded-lg px-2 py-1 text-stone-100 font-mono text-[10px]"
-                    />
-                  </div>
-                  <div>
-                    <div className="text-stone-400 mb-0.5">آدرس Endpoint</div>
-                    <input
-                      type="text"
-                      dir="ltr"
-                      value={ui.settings.aiEndpoint}
-                      onChange={(e) => c?.setSettings({ aiEndpoint: e.target.value })}
-                      className="w-full bg-black/50 border border-white/15 rounded-lg px-2 py-1 text-stone-100 font-mono text-[9.5px]"
-                    />
-                  </div>
+                  <p className="text-[10px] text-stone-400 leading-relaxed">
+                    در صورت خاموش بودن یا نبود اینترنت، شورای داخلی به‌صورت آفلاین پاسخ می‌دهد.
+                  </p>
                   <button
                     type="button"
                     onClick={() =>
@@ -395,9 +403,10 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
                         aiEndpoint: DEFAULT_COARENA_URL,
                       })
                     }
-                    className="text-[10px] text-amber-300/80 hover:text-amber-200 underline cursor-pointer"
+                    className="inline-flex items-center gap-1 text-[10px] text-amber-300/85 hover:text-amber-200 underline cursor-pointer"
                   >
-                    بازنشانی به تنظیمات پیش‌فرض gpt-6-luna
+                    <RotateCcw className="w-3 h-3" />
+                    <span>بازنشانی به تنظیمات پیش‌فرض</span>
                   </button>
                 </div>
               )}
@@ -413,17 +422,19 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
                     setMenuOpen(false);
                   }
                 }}
-                className="flex-1 py-1.5 rounded-lg border border-amber-400/30 bg-amber-500/12 hover:bg-amber-500/22 text-amber-200 text-[11px] cursor-pointer transition"
+                className="flex-1 py-1.5 rounded-lg border border-amber-400/30 bg-amber-500/12 hover:bg-amber-500/22 text-amber-200 text-[11px] cursor-pointer transition inline-flex items-center justify-center gap-1.5"
               >
-                🌱 سرزمین جدید
+                <Sprout className="w-3.5 h-3.5" />
+                <span>سرزمین جدید</span>
               </button>
               {onExit && (
                 <button
                   type="button"
                   onClick={() => { setMenuOpen(false); onExit(); }}
-                  className="px-3 py-1.5 rounded-lg border border-white/12 bg-white/5 hover:bg-rose-500/20 text-stone-300 hover:text-rose-200 text-[11px] cursor-pointer transition"
+                  className="px-3 py-1.5 rounded-lg border border-white/12 bg-white/5 hover:bg-rose-500/20 text-stone-300 hover:text-rose-200 text-[11px] cursor-pointer transition inline-flex items-center gap-1"
                 >
-                  خروج
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>خروج</span>
                 </button>
               )}
             </div>
@@ -435,18 +446,19 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
         </>
       )}
 
-      {/* ── Fading Cinema Subtitle Ticker (bottom-center, non-blocking!) ── */}
+      {/* ── Fading Cinema Subtitle Ticker ── */}
       {ui?.phase === 'playing' && !ui.hideHud && !ui.chatOpen && ui.subtitle && (
         <div
           key={ui.subtitle.id}
           onClick={() => c?.setChatOpen(true)}
           className="fixed bottom-16 left-1/2 -translate-x-1/2 z-10 max-w-[90vw] sm:max-w-lg px-4 py-1.5 rounded-full
-            text-[11.5px] text-amber-50/95 text-center truncate cursor-pointer transition-opacity
+            text-[11.5px] text-amber-50/95 text-center truncate cursor-pointer transition-opacity inline-flex items-center gap-1.5
             bg-black/48 hover:bg-black/68 backdrop-blur-md border border-amber-300/25 shadow-lg"
           style={{ marginBottom: 'env(safe-area-inset-bottom, 0px)' }}
         >
-          <span className="text-amber-300 font-semibold ml-1.5">{ui.subtitle.speaker}:</span>
-          <span>{ui.subtitle.text}</span>
+          <Crown className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+          <span className="text-amber-300 font-semibold shrink-0">{ui.subtitle.speaker}:</span>
+          <span className="truncate">{ui.subtitle.text}</span>
         </div>
       )}
 
@@ -469,7 +481,7 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
               background: 'linear-gradient(135deg, rgba(44, 28, 12, 0.88) 0%, rgba(24, 16, 8, 0.92) 100%)',
             }}
           >
-            <span className="text-base leading-none group-hover:rotate-[-8deg] transition-transform">👑</span>
+            <Crown className="w-4 h-4 text-amber-300 group-hover:rotate-[-8deg] transition-transform shrink-0" />
             <span>گفتگو با پادشاه</span>
             {ui.pendingVeto ? (
               <span className="flex items-center gap-0.5 text-[9.5px] px-1.5 py-0.5 rounded-full bg-rose-500/85 text-white font-bold animate-pulse">
@@ -483,20 +495,32 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
           </button>
 
           {snap && (
-            <div className="hidden sm:flex items-center gap-2.5 px-3 py-2 rounded-2xl text-[11px] text-stone-200/85 bg-black/36 backdrop-blur-md border border-white/12 pointer-events-none">
-              <span title="جمعیت">👥 {snap.pop}</span>
+            <div className="hidden sm:flex items-center gap-2.5 px-3 py-2 rounded-2xl text-[11px] text-stone-200/90 bg-black/36 backdrop-blur-md border border-white/12 pointer-events-none">
+              <span title="جمعیت" className="inline-flex items-center gap-1">
+                <Users className="w-3.5 h-3.5 text-sky-300" />
+                <span>{snap.pop}</span>
+              </span>
               <span className="text-white/20">|</span>
-              <span title="خزانه طلا">🪙 {snap.gold}</span>
+              <span title="خزانه طلا" className="inline-flex items-center gap-1">
+                <Coins className="w-3.5 h-3.5 text-amber-400" />
+                <span>{snap.gold}</span>
+              </span>
               <span className="text-white/20">|</span>
-              <span title="رضایت مردم" className={snap.popularity >= 65 ? 'text-emerald-300/95' : snap.popularity >= 45 ? 'text-amber-200/95' : 'text-rose-300'}>
-                😊 {snap.popularity}٪
+              <span
+                title="رضایت مردم"
+                className={`inline-flex items-center gap-1 ${
+                  snap.popularity >= 65 ? 'text-emerald-300/95' : snap.popularity >= 45 ? 'text-amber-200/95' : 'text-rose-300'
+                }`}
+              >
+                <Smile className="w-3.5 h-3.5" />
+                <span>{snap.popularity}٪</span>
               </span>
             </div>
           )}
         </div>
       )}
 
-      {/* ── Full-Screen Genshin-Style Royal Audience Dialogue (auto-pauses world & keyboard-safe!) ── */}
+      {/* ── Full-Screen Royal Audience Dialogue ── */}
       {ui?.phase === 'playing' && (
         <KingChat
           ui={ui}
@@ -523,10 +547,12 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
         </div>
       )}
 
-      {/* ── Gentle Portrait-Phone Landscape Prompt (preserves true fullscreen + landscape) ── */}
+      {/* ── Portrait-Phone Landscape Prompt ── */}
       {isPortraitPhone && !dismissRotate && ui?.phase === 'playing' && !ui.chatOpen && (
         <div className="fixed inset-0 z-40 flex flex-col items-center justify-center p-6 text-center bg-black/82 backdrop-blur-md">
-          <div className="text-5xl mb-4 animate-rotate-phone">📱</div>
+          <div className="w-16 h-16 rounded-2xl flex items-center justify-center mb-4 bg-amber-500/15 border border-amber-400/40 animate-rotate-phone">
+            <Smartphone className="w-8 h-8 text-amber-300" />
+          </div>
           <h3 className="text-lg font-bold text-amber-100">برای تماشای بهتر گوشی را افقی کنید</h3>
           <p className="text-xs text-stone-300 mt-1.5 max-w-xs leading-relaxed">
             قلمرو سه‌بعدی در حالت افقی و تمام‌صفحه بسیار باشکوه‌تر و گسترده‌تر دیده می‌شود.
@@ -539,9 +565,10 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
                 setFs(on);
                 setDismissRotate(true);
               }}
-              className="px-4 py-2 rounded-xl bg-gradient-to-b from-amber-400 to-amber-600 text-[#1b1106] font-bold text-xs cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-b from-amber-400 to-amber-600 text-[#1b1106] font-bold text-xs cursor-pointer"
             >
-              ⛶ تمام‌صفحه افقی
+              <Maximize2 className="w-3.5 h-3.5" />
+              <span>تمام‌صفحه افقی</span>
             </button>
             <button
               type="button"

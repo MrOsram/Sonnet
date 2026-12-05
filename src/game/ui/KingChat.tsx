@@ -1,7 +1,35 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { buildingIconUrl } from '../data';
+import {
+  ArrowUpRight,
+  Ban,
+  BarChart3,
+  Check,
+  Coins,
+  Crown,
+  Flame,
+  Handshake,
+  Keyboard,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  Mountain,
+  Pause,
+  Play,
+  Scale,
+  ScrollText,
+  Send,
+  Shield,
+  Smile,
+  Sparkles,
+  Swords,
+  TreePine,
+  Users,
+  Wheat,
+  X,
+} from 'lucide-react';
 import type { UIState } from '../controller';
 import type { ChatMessage, Verdict } from '../brain';
+import { ActionIcon, MoodIcon, PromptIcon, resolveBuildingIconUrl } from './Icons';
 
 interface Props {
   ui: UIState;
@@ -20,38 +48,52 @@ interface ViewportBox {
   kbOpen: boolean;
 }
 
-const VERDICT_META: Record<Verdict, { label: string; icon: string; cls: string }> = {
+const ACCEPT_VETO_MESSAGE = 'درست می‌فرمایید، حق با شماست. از این پیشنهاد صرف‌نظر می‌کنم.';
+
+const VERDICT_META: Record<
+  Verdict,
+  { label: string; Icon: React.ComponentType<{ className?: string }>; cls: string }
+> = {
   APPROVED: {
     label: 'تأیید و اجرا شد',
-    icon: '✓',
+    Icon: Check,
     cls: 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50',
   },
   VETOED: {
     label: 'وتو شد',
-    icon: '⛔',
+    Icon: Ban,
     cls: 'bg-rose-600/25 text-rose-200 border-rose-400/60',
   },
   COMPROMISE: {
     label: 'توافق و سازش',
-    icon: '⚖️',
+    Icon: Scale,
     cls: 'bg-amber-500/22 text-amber-200 border-amber-400/55',
   },
   DISCUSS: {
     label: 'مشورت دربار',
-    icon: '💬',
+    Icon: MessageSquare,
     cls: 'bg-stone-500/22 text-stone-200 border-stone-400/35',
   },
   PROACTIVE: {
     label: 'پیام پادشاه',
-    icon: '📜',
+    Icon: ScrollText,
     cls: 'bg-amber-400/16 text-amber-100 border-amber-300/40',
   },
 };
 
-function fmtClock(sec: number): string {
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+/** Render simple inline **bold** spans safely without exposing raw markdown asterisks. */
+function renderRichText(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  if (parts.length === 1) return text;
+  return parts.map((part, idx) =>
+    part.startsWith('**') && part.endsWith('**') && part.length > 4 ? (
+      <strong key={idx} className="font-extrabold text-amber-200">
+        {part.slice(2, -2)}
+      </strong>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    ),
+  );
 }
 
 function isFinePointerDesktop(): boolean {
@@ -111,7 +153,6 @@ function useVisualViewport(active: boolean, inputFocused: boolean): ViewportBox 
   useEffect(() => {
     if (!active) return;
     const update = () => {
-      // Prevent iOS Safari / Android Chrome from drifting document scroll behind overlay
       if (window.scrollY !== 0) window.scrollTo(0, 0);
       setBox(measure());
     };
@@ -161,7 +202,6 @@ export const KingChat: React.FC<Props> = ({
     }
   }, []);
 
-  // Auto-scroll smoothly whenever messages arrive, King thinks, or keyboard resizes viewport!
   useEffect(() => {
     if (!ui.chatOpen) return;
     const raf = requestAnimationFrame(() => scrollToBottom(vp.kbOpen));
@@ -174,7 +214,6 @@ export const KingChat: React.FC<Props> = ({
     };
   }, [ui.chatOpen, ui.messages.length, ui.kingTyping, vp.height, vp.kbOpen, inputFocused, scrollToBottom]);
 
-  // Only auto-focus composer on desktop with hardware keyboard (NEVER slam open mobile soft keyboard on enter!)
   useEffect(() => {
     if (ui.chatOpen) {
       setInfoTab(null);
@@ -199,11 +238,8 @@ export const KingChat: React.FC<Props> = ({
     const clean = draft.trim();
     if (!clean || ui.kingTyping) return;
     setDraft('');
-    // Reset textarea height cleanly
     if (inputRef.current) inputRef.current.style.height = 'auto';
     onSend(clean);
-    // On mobile/touch soft keyboard, dismiss keyboard on Send so the player immediately sees
-    // BOTH their own message and the King's full reply & verdict across the entire screen!
     if (!isFinePointerDesktop() || vp.kbOpen) {
       inputRef.current?.blur();
       setInputFocused(false);
@@ -217,26 +253,25 @@ export const KingChat: React.FC<Props> = ({
   };
 
   const snap = ui.snap;
-  const moodMeta =
+  const moodStyle =
     ui.mood === 'خوشحال' || ui.mood === 'خشنود'
-      ? { emoji: '☀️', glow: 'from-amber-400/35 via-yellow-500/15 to-transparent', ring: 'border-amber-300/70' }
+      ? { glow: 'from-amber-400/35 via-yellow-500/15 to-transparent', ring: 'border-amber-300/70', iconCls: 'text-amber-300' }
       : ui.mood === 'مقتدر'
-        ? { emoji: '⚔️', glow: 'from-rose-500/30 via-amber-500/15 to-transparent', ring: 'border-rose-300/65' }
+        ? { glow: 'from-rose-500/30 via-amber-500/15 to-transparent', ring: 'border-rose-300/65', iconCls: 'text-rose-300' }
         : ui.mood === 'نگران'
-          ? { emoji: '🌧', glow: 'from-sky-400/25 via-stone-500/15 to-transparent', ring: 'border-sky-300/55' }
+          ? { glow: 'from-sky-400/25 via-stone-500/15 to-transparent', ring: 'border-sky-300/55', iconCls: 'text-sky-300' }
           : ui.mood === 'مشتاق'
-            ? { emoji: '✨', glow: 'from-emerald-400/30 via-amber-400/15 to-transparent', ring: 'border-emerald-300/65' }
-            : { emoji: '🕯', glow: 'from-amber-500/25 via-stone-600/15 to-transparent', ring: 'border-amber-400/55' };
+            ? { glow: 'from-emerald-400/30 via-amber-400/15 to-transparent', ring: 'border-emerald-300/65', iconCls: 'text-emerald-300' }
+            : { glow: 'from-amber-500/25 via-stone-600/15 to-transparent', ring: 'border-amber-400/55', iconCls: 'text-amber-200' };
 
   const statusColor =
     ui.apiMode === 'thinking' ? 'bg-amber-400 animate-pulse' :
     ui.apiMode === 'live' ? 'bg-emerald-400' :
-    ui.apiMode === 'fallback' ? 'bg-amber-500/90' : 'bg-sky-400';
+    ui.apiMode === 'fallback' ? 'bg-amber-500/90' : 'bg-emerald-400/85';
 
   const statusText =
     ui.apiMode === 'thinking' ? 'در حال پاسخ...' :
-    ui.apiMode === 'live' ? ui.activeModel :
-    ui.apiMode === 'fallback' ? 'شورای داخلی' : ui.settings.aiModel;
+    ui.apiMode === 'fallback' ? 'شورای داخلی' : 'آنلاین';
 
   const resumeLabel =
     ui.sessionDecrees > 0
@@ -268,7 +303,6 @@ export const KingChat: React.FC<Props> = ({
         paddingRight: 'env(safe-area-inset-right, 0px)',
       }}
     >
-      {/* Subtle Genshin-style antique gold letterbox hairline on top (hidden while keyboard open) */}
       {!isCompactKb && (
         <div
           className="h-[2px] w-full shrink-0 pointer-events-none"
@@ -278,18 +312,20 @@ export const KingChat: React.FC<Props> = ({
         />
       )}
 
-      {/* ═══════════════════ TOP BAR (auto-collapses to 34px when keyboard is open!) ═══════════════════ */}
+      {/* ═══════════════════ TOP BAR ═══════════════════ */}
       <header
         className={`shrink-0 border-b border-amber-300/20 bg-black/45 flex items-center justify-between gap-2 ${
           isUltraTight ? 'h-[30px] px-2' : isCompactKb ? 'h-[36px] px-2.5' : isTightLandscape ? 'h-[44px] px-3.5' : 'h-[54px] px-4 sm:px-6'
         }`}
       >
         <div className="flex items-center gap-2 min-w-0">
-          <div className="relative flex items-center justify-center shrink-0">
-            <span className={isCompactKb ? 'text-sm leading-none' : 'text-xl leading-none'}>👑</span>
+          <div className={`relative flex items-center justify-center rounded-full bg-amber-500/18 border border-amber-300/45 shrink-0 ${
+            isCompactKb ? 'w-6 h-6' : 'w-8 h-8'
+          }`}>
+            <Crown className={isCompactKb ? 'w-3.5 h-3.5 text-amber-300' : 'w-4 h-4 text-amber-300'} />
             <span
               className={`absolute -bottom-0.5 -left-0.5 w-2 h-2 rounded-full ring-2 ring-[#120c07] ${statusColor}`}
-              title={ui.lastApiError || statusText}
+              title={statusText}
             />
           </div>
           <div className="flex items-center gap-1.5 min-w-0">
@@ -298,22 +334,24 @@ export const KingChat: React.FC<Props> = ({
             </h2>
             {!isCompactKb && (
               <span className="hidden xs:inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-amber-400/12 border border-amber-300/30 text-amber-200/95 shrink-0">
-                <span>⏸</span>
+                <Pause className="w-2.5 h-2.5" />
                 <span>مکث</span>
               </span>
             )}
             {ui.pendingVeto && isCompactKb && (
-              <span className="text-[9.5px] px-1.5 py-0.5 rounded-full bg-rose-600/35 border border-rose-400/55 text-rose-100 truncate max-w-[140px]">
-                ⛔ {ui.pendingVeto.topic}
+              <span className="inline-flex items-center gap-1 text-[9.5px] px-1.5 py-0.5 rounded-full bg-rose-600/35 border border-rose-400/55 text-rose-100 truncate max-w-[140px]">
+                <Ban className="w-2.5 h-2.5 shrink-0" />
+                <span className="truncate">{ui.pendingVeto.topic}</span>
               </span>
             )}
             {!isCompactKb && (
-              <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/6 border border-white/12 text-amber-100/85 shrink-0">
-                {moodMeta.emoji} {ui.mood}
+              <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-white/6 border border-white/12 text-amber-100/85 shrink-0">
+                <MoodIcon mood={ui.mood} className={`w-3 h-3 ${moodStyle.iconCls}`} />
+                <span>{ui.mood}</span>
               </span>
             )}
             {!isCompactKb && (
-              <span className="hidden md:inline-block text-[10px] text-stone-400 font-mono opacity-80 truncate" dir="ltr">
+              <span className="hidden md:inline-block text-[10px] text-stone-400 opacity-85 truncate">
                 • {statusText}
               </span>
             )}
@@ -328,7 +366,7 @@ export const KingChat: React.FC<Props> = ({
               onClick={dismissKeyboard}
               className="h-[26px] px-2 rounded-lg text-[10.5px] font-medium bg-white/10 hover:bg-white/18 border border-white/15 text-amber-100 cursor-pointer flex items-center gap-1"
             >
-              <span>⌨</span>
+              <Keyboard className="w-3 h-3" />
               <span>بستن</span>
             </button>
           ) : (
@@ -337,39 +375,40 @@ export const KingChat: React.FC<Props> = ({
                 <button
                   type="button"
                   onClick={() => setInfoTab((t) => (t === 'stats' ? null : 'stats'))}
-                  className={`h-8 px-2.5 rounded-xl text-[11px] border transition cursor-pointer ${
+                  className={`h-8 px-2.5 rounded-xl text-[11px] border transition cursor-pointer inline-flex items-center gap-1.5 ${
                     infoTab === 'stats'
                       ? 'bg-amber-400/22 border-amber-300/60 text-amber-100'
                       : 'bg-white/6 hover:bg-white/12 border-white/12 text-stone-200'
                   }`}
                 >
-                  📊 آمار
+                  <BarChart3 className="w-3.5 h-3.5 text-amber-300" />
+                  <span>آمار</span>
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => setInfoTab((t) => (t === 'charter' ? null : 'charter'))}
                 title="میثاق دوقدرتی (توازن قدرت و وتو)"
-                className={`h-8 px-2.5 rounded-xl text-[11px] border transition cursor-pointer ${
+                className={`h-8 px-2.5 rounded-xl text-[11px] border transition cursor-pointer inline-flex items-center gap-1.5 ${
                   infoTab === 'charter'
                     ? 'bg-amber-400/22 border-amber-300/60 text-amber-100'
                     : 'bg-white/6 hover:bg-white/12 border-white/12 text-stone-200'
                 }`}
               >
-                ⚖️ <span className="hidden sm:inline">میثاق</span>
+                <Scale className="w-3.5 h-3.5 text-amber-300" />
+                <span className="hidden sm:inline">میثاق</span>
               </button>
               <button
                 type="button"
                 onClick={onToggleFs}
                 title={isFs ? 'خروج از تمام‌صفحه' : 'تمام‌صفحه واقعی'}
-                className="w-8 h-8 rounded-xl flex items-center justify-center text-xs bg-white/6 hover:bg-white/12 border border-white/12 text-stone-200 cursor-pointer transition"
+                className="w-8 h-8 rounded-xl flex items-center justify-center bg-white/6 hover:bg-white/12 border border-white/12 text-stone-200 cursor-pointer transition"
               >
-                {isFs ? '🗗' : '⛶'}
+                {isFs ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
               </button>
             </>
           )}
 
-          {/* Primary Genshin-style Resume Button */}
           <button
             type="button"
             onMouseDown={(e) => e.preventDefault()}
@@ -381,13 +420,13 @@ export const KingChat: React.FC<Props> = ({
                 isCompactKb ? 'h-[26px] px-2.5 text-[10.5px]' : 'h-8 px-3.5 text-[11.5px]'
               }`}
           >
-            <span>▶</span>
+            <Play className="w-3 h-3 fill-current" />
             <span>{isCompactKb ? 'ادامه' : resumeLabel}</span>
           </button>
         </div>
       </header>
 
-      {/* Optional Floating Popover (Stats / Dual-Authority Charter — zero vertical push on messages!) */}
+      {/* Optional Floating Popover */}
       {!isCompactKb && infoTab && (
         <div
           className="absolute top-[52px] left-3 right-3 sm:right-auto sm:w-80 z-30 rounded-2xl p-3 text-[11px] border border-amber-300/40 shadow-2xl"
@@ -397,43 +436,64 @@ export const KingChat: React.FC<Props> = ({
           }}
         >
           <div className="flex items-center justify-between mb-2 pb-1.5 border-b border-white/10">
-            <span className="font-bold text-amber-200">
-              {infoTab === 'charter' ? '⚖️ میثاق دوقدرتی (توازن قدرت)' : '📊 وضعیت لحظه‌ای قلمرو'}
+            <span className="font-bold text-amber-200 inline-flex items-center gap-1.5">
+              {infoTab === 'charter' ? (
+                <>
+                  <Scale className="w-3.5 h-3.5 text-amber-300" />
+                  <span>میثاق دوقدرتی (توازن قدرت)</span>
+                </>
+              ) : (
+                <>
+                  <BarChart3 className="w-3.5 h-3.5 text-amber-300" />
+                  <span>وضعیت لحظه‌ای قلمرو</span>
+                </>
+              )}
             </span>
             <button
               type="button"
               onClick={() => setInfoTab(null)}
-              className="text-stone-400 hover:text-white px-1 cursor-pointer"
+              className="text-stone-400 hover:text-white p-0.5 rounded-lg cursor-pointer"
+              aria-label="بستن"
             >
-              ✕
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
           {infoTab === 'charter' ? (
             <div className="grid grid-cols-2 gap-2 leading-relaxed">
               <div className="p-2 rounded-xl bg-sky-500/12 border border-sky-400/30 text-sky-100">
-                <div className="font-bold text-sky-300 mb-0.5">🛡️ قدرت شما (~۵۰٪)</div>
-                سپاه و سرباز، رژه، دیوار و برج، معادن، مزارع، بازار و تجارت، گسترش مرز
+                <div className="font-bold text-sky-300 mb-0.5 inline-flex items-center gap-1">
+                  <Shield className="w-3 h-3" />
+                  <span>قدرت شما (~۵۰٪)</span>
+                </div>
+                <div>سپاه و سرباز، رژه، دیوار و برج، معادن، مزارع، بازار و تجارت، گسترش مرز</div>
               </div>
               <div className="p-2 rounded-xl bg-amber-500/12 border border-amber-400/30 text-amber-100">
-                <div className="font-bold text-amber-300 mb-0.5">👑 وتوی شاه (~۵۰٪)</div>
-                مالیات، جیره غذایی، جشن سلطنتی، کلیسا و باغ — با <b>منطق و مصالحه</b> وتو را بشکنید!
+                <div className="font-bold text-amber-300 mb-0.5 inline-flex items-center gap-1">
+                  <Crown className="w-3 h-3" />
+                  <span>وتوی شاه (~۵۰٪)</span>
+                </div>
+                <div>مالیات، جیره غذایی، جشن سلطنتی، کلیسا و باغ — با <b>منطق و مصالحه</b> وتو را بشکنید!</div>
               </div>
             </div>
           ) : snap ? (
             <div className="space-y-2">
               <div className="flex items-center justify-between text-[10.5px]">
                 <span className="text-stone-300">احترام و نفوذ شما: <strong className="text-amber-300">{ui.respect}٪</strong></span>
-                <span className="text-stone-400">✓{ui.approvedCount} · ⛔{ui.vetoedCount} · 🔥{ui.overturnedCount}</span>
+                <span className="text-stone-300 inline-flex items-center gap-2">
+                  <span className="inline-flex items-center gap-0.5 text-emerald-300"><Check className="w-3 h-3" />{ui.approvedCount}</span>
+                  <span className="inline-flex items-center gap-0.5 text-rose-300"><Ban className="w-3 h-3" />{ui.vetoedCount}</span>
+                  <span className="inline-flex items-center gap-0.5 text-amber-300"><Flame className="w-3 h-3" />{ui.overturnedCount}</span>
+                </span>
               </div>
               <div className="grid grid-cols-2 gap-1.5 text-[10.5px]">
-                <StatCell icon="🪙" val={snap.gold} label="طلا" />
-                <StatCell icon="🪵" val={snap.wood} label="چوب" />
-                <StatCell icon="🪨" val={snap.stone} label="سنگ" />
-                <StatCell icon="🍞" val={snap.food} label="غذا" />
-                <StatCell icon="👥" val={`${snap.pop}/${snap.cap}`} label="جمعیت" />
-                <StatCell icon="⚔️" val={snap.army} label="سپاه" />
-                <StatCell icon="😊" val={`${snap.popularity}٪`} label="رضایت" />
-                <StatCell icon="⚖️" val={snap.taxName} label="مالیات" />
+                <StatCell Icon={Coins} iconCls="text-amber-400" val={snap.gold} label="طلا" />
+                <StatCell Icon={TreePine} iconCls="text-emerald-400" val={snap.wood} label="چوب" />
+                <StatCell Icon={Mountain} iconCls="text-stone-300" val={snap.stone} label="سنگ" />
+                <StatCell Icon={Wheat} iconCls="text-yellow-300" val={snap.food} label="غذا" />
+                <StatCell Icon={Users} iconCls="text-sky-300" val={`${snap.pop}/${snap.cap}`} label="جمعیت" />
+                <StatCell Icon={Swords} iconCls="text-rose-300" val={snap.army} label="سپاه" />
+                <StatCell Icon={Smile} iconCls="text-amber-300" val={`${snap.popularity}٪`} label="رضایت" />
+                <StatCell Icon={Scale} iconCls="text-amber-200" val={snap.taxName} label="مالیات" />
               </div>
             </div>
           ) : null}
@@ -450,28 +510,36 @@ export const KingChat: React.FC<Props> = ({
               : 'max-w-5xl px-3 sm:px-6 py-3 sm:py-4 gap-4'
         }`}
       >
-        {/* ── Primary Conversation Column (takes 100% height when keyboard open!) ── */}
         <div className="flex-1 min-w-0 min-h-0 flex flex-col">
-          {/* Pending Veto Banner (only when keyboard is CLOSED so it never steals typing space!) */}
+          {/* Pending Veto Banner with direct one-click Accept Veto action */}
           {ui.pendingVeto && !isCompactKb && (
             <div
               className={`shrink-0 rounded-xl bg-gradient-to-l from-rose-950/85 via-[#2a1214]/90 to-amber-950/60 border border-rose-400/50 flex items-center justify-between gap-2 shadow-lg ${
                 isTightLandscape ? 'px-3 py-1.5 mb-1.5 text-[10.5px]' : 'px-3.5 py-2 mb-2.5 text-[11.5px]'
               }`}
             >
-              <div className="min-w-0">
-                <span className="font-bold text-rose-200 ml-1.5">⛔ وتوی باز: {ui.pendingVeto.topic}</span>
-                <span className="text-stone-300/90 hidden sm:inline">
-                  — با دلیل منطقی یا مصالحه (جیره/جشن/موقت) پادشاه را قانع کنید.
-                </span>
+              <div className="min-w-0 flex items-center gap-1.5">
+                <Ban className="w-3.5 h-3.5 text-rose-300 shrink-0" />
+                <div className="truncate">
+                  <span className="font-bold text-rose-200 ml-1.5">وتوی باز: {ui.pendingVeto.topic}</span>
+                  <span className="text-stone-300/90 hidden sm:inline">
+                    — با منطق/مصالحه قانعش کنید یا وتو را بپذیرید.
+                  </span>
+                </div>
               </div>
-              <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/25 border border-rose-400/40 text-rose-100 shrink-0">
-                در انتظار اقناع
-              </span>
+              <button
+                type="button"
+                disabled={ui.kingTyping}
+                onClick={() => onSend(ACCEPT_VETO_MESSAGE)}
+                className="inline-flex items-center gap-1 text-[10.5px] font-bold px-2.5 py-1 rounded-lg bg-amber-500/22 hover:bg-amber-500/35 border border-amber-300/55 text-amber-100 shrink-0 transition cursor-pointer disabled:opacity-40"
+              >
+                <Handshake className="w-3 h-3 text-amber-300" />
+                <span>پذیرش وتو</span>
+              </button>
             </div>
           )}
 
-          {/* Scrollable Message Thread — explicitly pan-y touch enabled for smooth mobile scrolling! */}
+          {/* Scrollable Message Thread */}
           <div
             ref={listRef}
             onTouchStart={(e) => e.stopPropagation()}
@@ -493,8 +561,8 @@ export const KingChat: React.FC<Props> = ({
             {ui.kingTyping && (
               <div className="flex items-start gap-2">
                 {!isCompactKb && (
-                  <div className="w-8 h-8 rounded-full flex items-center justify-center bg-gradient-to-br from-amber-500/35 to-amber-950/90 border border-amber-300/55 text-sm shrink-0 mt-0.5">
-                    👑
+                  <div className="w-8 h-8 rounded-full flex items-center justify-center bg-gradient-to-br from-amber-500/35 to-amber-950/90 border border-amber-300/55 shrink-0 mt-0.5">
+                    <Crown className="w-4 h-4 text-amber-300" />
                   </div>
                 )}
                 <div
@@ -513,7 +581,7 @@ export const KingChat: React.FC<Props> = ({
             )}
           </div>
 
-          {/* Contextual Quick-Prompt Chips (hidden while soft keyboard is open!) */}
+          {/* Contextual Quick-Prompt Chips */}
           {!isCompactKb && ui.suggestedPrompts.length > 0 && (
             <div
               onTouchStart={(e) => e.stopPropagation()}
@@ -527,7 +595,7 @@ export const KingChat: React.FC<Props> = ({
                   type="button"
                   disabled={ui.kingTyping}
                   onClick={() => onSend(p.text)}
-                  className={`whitespace-nowrap text-[11px] px-3 py-1 rounded-full border transition cursor-pointer disabled:opacity-40 backdrop-blur-sm ${
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap text-[11px] px-3 py-1 rounded-full border transition cursor-pointer disabled:opacity-40 backdrop-blur-sm ${
                     p.tag === 'logic'
                       ? 'bg-emerald-950/70 hover:bg-emerald-900/80 border-emerald-400/45 text-emerald-100'
                       : p.tag === 'king'
@@ -535,13 +603,14 @@ export const KingChat: React.FC<Props> = ({
                         : 'bg-sky-950/70 hover:bg-sky-900/80 border-sky-400/45 text-sky-100'
                   }`}
                 >
-                  {p.label}
+                  <PromptIcon name={p.icon} className="w-3 h-3 opacity-90 shrink-0" />
+                  <span>{p.label}</span>
                 </button>
               ))}
             </div>
           )}
 
-          {/* ── Sleek Composer Bar (always pinned cleanly right above soft keyboard!) ── */}
+          {/* Composer Bar */}
           <div className={`shrink-0 ${isCompactKb ? 'pt-1 pb-0.5' : 'pt-1.5 pb-0.5'}`}>
             <div
               className={`flex items-center gap-2 rounded-2xl border transition shadow-xl ${
@@ -571,7 +640,7 @@ export const KingChat: React.FC<Props> = ({
                 }}
                 placeholder={
                   ui.pendingVeto
-                    ? 'استدلال یا مصالحه برای شکستن وتو...'
+                    ? 'استدلال برای شکستن وتو یا پذیرش آن...'
                     : 'پیام، فرمان یا پیشنهاد به پادشاه...'
                 }
                 className={`flex-1 bg-transparent resize-none outline-none text-amber-50 placeholder:text-stone-400/75 overflow-y-auto ${
@@ -583,44 +652,46 @@ export const KingChat: React.FC<Props> = ({
                 disabled={!draft.trim() || ui.kingTyping}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={submit}
-                className={`rounded-xl font-extrabold shrink-0 transition cursor-pointer
+                className={`inline-flex items-center gap-1.5 rounded-xl font-extrabold shrink-0 transition cursor-pointer
                   bg-gradient-to-b from-amber-300 via-amber-400 to-amber-600 text-[#1b1106]
                   border border-amber-100/60 shadow-md hover:brightness-110 active:scale-95
                   disabled:opacity-30 disabled:cursor-not-allowed ${
                     isCompactKb ? 'px-3 py-1 text-[11.5px]' : 'px-4 py-1.5 text-[12.5px]'
                   }`}
               >
-                ارسال
+                <Send className="w-3.5 h-3.5" />
+                <span>ارسال</span>
               </button>
             </div>
           </div>
         </div>
 
-        {/* ── Side Royal Portrait & Telemetry Rail (Landscape / Desktop when keyboard CLOSED — 0px vertical cost!) ── */}
+        {/* ── Side Royal Portrait & Telemetry Rail ── */}
         {showSideRail && snap && (
           <aside className="w-[218px] lg:w-[252px] shrink-0 hidden sm:flex flex-col gap-2.5 overflow-y-auto no-scrollbar">
-            {/* King Emblem & Mood Aura Card */}
             <div
               className={`rounded-2xl border border-amber-300/28 bg-[#18110a]/82 p-3 flex flex-col items-center text-center relative overflow-hidden ${
                 isTightLandscape ? 'py-2' : 'py-3.5'
               }`}
             >
-              <div className={`absolute inset-0 bg-gradient-to-b ${moodMeta.glow} pointer-events-none`} />
+              <div className={`absolute inset-0 bg-gradient-to-b ${moodStyle.glow} pointer-events-none`} />
               <div
-                className={`relative rounded-full flex items-center justify-center border-2 ${moodMeta.ring} bg-gradient-to-br from-amber-500/35 to-[#160e07] shadow-[0_0_26px_rgba(245,196,81,0.3)] ${
-                  isTightLandscape ? 'w-11 h-11 text-2xl' : 'w-14 h-14 text-3xl'
+                className={`relative rounded-full flex items-center justify-center border-2 ${moodStyle.ring} bg-gradient-to-br from-amber-500/35 to-[#160e07] shadow-[0_0_26px_rgba(245,196,81,0.3)] ${
+                  isTightLandscape ? 'w-11 h-11' : 'w-14 h-14'
                 }`}
               >
-                👑
+                <Crown className={isTightLandscape ? 'w-5 h-5 text-amber-300' : 'w-7 h-7 text-amber-300'} />
               </div>
               <div className="relative mt-1.5 font-extrabold text-amber-100 text-[13px]">
                 سلطان فرهاد شاه
               </div>
-              <div className="relative text-[10px] text-amber-300/85 mt-0.5">
-                {snap.eraName} • {moodMeta.emoji} {ui.mood}
+              <div className="relative inline-flex items-center gap-1 text-[10px] text-amber-300/85 mt-0.5">
+                <span>{snap.eraName}</span>
+                <span>•</span>
+                <MoodIcon mood={ui.mood} className={`w-3 h-3 ${moodStyle.iconCls}`} />
+                <span>{ui.mood}</span>
               </div>
 
-              {/* Respect Bar */}
               <div className="relative w-full mt-2.5">
                 <div className="flex items-center justify-between text-[10px] text-stone-300 mb-1">
                   <span>احترام شما</span>
@@ -641,29 +712,40 @@ export const KingChat: React.FC<Props> = ({
                   />
                 </div>
                 <div className="flex items-center justify-around text-[10px] mt-1.5 pt-1.5 border-t border-white/10">
-                  <span className="text-emerald-300" title="تأییدشده">✓ {ui.approvedCount}</span>
-                  <span className="text-rose-300" title="وتوشده">⛔ {ui.vetoedCount}</span>
-                  <span className="text-amber-300" title="وتوهای شکسته‌شده">🔥 {ui.overturnedCount}</span>
+                  <span className="inline-flex items-center gap-1 text-emerald-300" title="تأییدشده">
+                    <Check className="w-3 h-3" /> {ui.approvedCount}
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-rose-300" title="وتوشده">
+                    <Ban className="w-3 h-3" /> {ui.vetoedCount}
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-amber-300" title="وتوهای شکسته‌شده">
+                    <Flame className="w-3 h-3" /> {ui.overturnedCount}
+                  </span>
                 </div>
               </div>
             </div>
 
-            {/* Live Kingdom Numbers (2×4 compact grid for referencing during persuasion!) */}
             <div className="rounded-2xl border border-amber-300/20 bg-[#161009]/80 p-2.5">
               <div className="grid grid-cols-2 gap-1.5 text-[10.5px]">
-                <StatCell icon="🪙" val={snap.gold} label="طلا" />
-                <StatCell icon="😊" val={`${snap.popularity}٪`} label="رضایت" highlight={snap.popularity >= 65 ? 'good' : snap.popularity < 45 ? 'bad' : undefined} />
-                <StatCell icon="🍞" val={snap.food} label="غذا" />
-                <StatCell icon="⚔️" val={snap.army} label="سپاه" />
-                <StatCell icon="🪵" val={snap.wood} label="چوب" />
-                <StatCell icon="🪨" val={snap.stone} label="سنگ" />
-                <StatCell icon="👥" val={`${snap.pop}/${snap.cap}`} label="جمعیت" />
-                <StatCell icon="⚖️" val={snap.taxName} label="مالیات" />
+                <StatCell Icon={Coins} iconCls="text-amber-400" val={snap.gold} label="طلا" />
+                <StatCell Icon={Smile} iconCls="text-amber-300" val={`${snap.popularity}٪`} label="رضایت" highlight={snap.popularity >= 65 ? 'good' : snap.popularity < 45 ? 'bad' : undefined} />
+                <StatCell Icon={Wheat} iconCls="text-yellow-300" val={snap.food} label="غذا" />
+                <StatCell Icon={Swords} iconCls="text-rose-300" val={snap.army} label="سپاه" />
+                <StatCell Icon={TreePine} iconCls="text-emerald-400" val={snap.wood} label="چوب" />
+                <StatCell Icon={Mountain} iconCls="text-stone-300" val={snap.stone} label="سنگ" />
+                <StatCell Icon={Users} iconCls="text-sky-300" val={`${snap.pop}/${snap.cap}`} label="جمعیت" />
+                <StatCell Icon={Scale} iconCls="text-amber-200" val={snap.taxName} label="مالیات" />
               </div>
               {!isTightLandscape && (
                 <div className="mt-2 pt-2 border-t border-white/8 text-[10px] text-stone-400 space-y-1 leading-snug">
-                  <div><span className="text-sky-300 font-semibold">🛡️ شما:</span> سپاه، دیوار، اقتصاد</div>
-                  <div><span className="text-amber-300 font-semibold">👑 شاه:</span> مالیات، جیره، جشن</div>
+                  <div className="flex items-center gap-1">
+                    <Shield className="w-3 h-3 text-sky-300 shrink-0" />
+                    <span><span className="text-sky-300 font-semibold">شما:</span> سپاه، دیوار، اقتصاد</span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <Crown className="w-3 h-3 text-amber-300 shrink-0" />
+                    <span><span className="text-amber-300 font-semibold">شاه:</span> مالیات، جیره، جشن</span>
+                  </div>
                 </div>
               )}
             </div>
@@ -671,7 +753,6 @@ export const KingChat: React.FC<Props> = ({
         )}
       </div>
 
-      {/* Subtle Genshin-style bottom antique gold hairline (hidden while keyboard open) */}
       {!isCompactKb && (
         <div
           className="h-[2px] w-full shrink-0 pointer-events-none"
@@ -684,14 +765,18 @@ export const KingChat: React.FC<Props> = ({
   );
 };
 
-const StatCell: React.FC<{ icon: string; val: string | number; label: string; highlight?: 'good' | 'bad' }> = ({
-  icon,
-  val,
-  label,
-  highlight,
-}) => (
+const StatCell: React.FC<{
+  Icon: React.ComponentType<{ className?: string }>;
+  iconCls?: string;
+  val: string | number;
+  label: string;
+  highlight?: 'good' | 'bad';
+}> = ({ Icon, iconCls = 'text-amber-300', val, label, highlight }) => (
   <div className="rounded-xl bg-black/35 border border-white/8 px-2 py-1 flex items-center justify-between gap-1">
-    <span className="text-stone-400 text-[9.5px] truncate">{icon} {label}</span>
+    <span className="text-stone-400 text-[9.5px] inline-flex items-center gap-1 truncate">
+      <Icon className={`w-3 h-3 shrink-0 ${iconCls}`} />
+      <span className="truncate">{label}</span>
+    </span>
     <span
       className={`font-bold text-[10.5px] shrink-0 ${
         highlight === 'good' ? 'text-emerald-300' : highlight === 'bad' ? 'text-rose-300' : 'text-amber-100'
@@ -701,6 +786,21 @@ const StatCell: React.FC<{ icon: string; val: string | number; label: string; hi
     </span>
   </div>
 );
+
+const ActionThumb: React.FC<{ buildingId?: string; icon?: string }> = ({ buildingId, icon }) => {
+  const [failed, setFailed] = useState(false);
+  if (buildingId && !failed) {
+    return (
+      <img
+        src={resolveBuildingIconUrl(buildingId)}
+        alt=""
+        onError={() => setFailed(true)}
+        className="w-4 h-4 rounded object-contain shrink-0"
+      />
+    );
+  }
+  return <ActionIcon name={icon} className="w-3.5 h-3.5 shrink-0" />;
+};
 
 const DialogueCard: React.FC<{
   msg: ChatMessage;
@@ -719,7 +819,7 @@ const DialogueCard: React.FC<{
         </div>
         {!compact && (
           <span className="text-[9.5px] text-stone-400/80 mt-0.5 px-1">
-            شما (نایب‌السلطنه) • {fmtClock(msg.time)}
+            شما (نایب‌السلطنه)
           </span>
         )}
       </div>
@@ -727,15 +827,13 @@ const DialogueCard: React.FC<{
   }
 
   const vm = msg.verdict ? VERDICT_META[msg.verdict] : null;
-  const domainLabel =
-    msg.domain === 'player' ? '🛡️ حوزه شما' :
-    msg.domain === 'king' ? '👑 حوزه پادشاه' : '';
+  const VerdictIcon = vm?.Icon;
 
   return (
     <div className="flex items-start gap-2 max-w-[95%]">
       {!compact && (
-        <div className="w-8 h-8 rounded-full flex items-center justify-center bg-gradient-to-br from-amber-500/35 to-amber-950/90 border border-amber-300/50 text-sm shrink-0 mt-0.5 shadow">
-          👑
+        <div className="w-8 h-8 rounded-full flex items-center justify-center bg-gradient-to-br from-amber-500/35 to-amber-950/90 border border-amber-300/50 shrink-0 mt-0.5 shadow">
+          <Crown className="w-4 h-4 text-amber-300" />
         </div>
       )}
       <div className="flex-1 min-w-0">
@@ -747,27 +845,43 @@ const DialogueCard: React.FC<{
               ? 'bg-gradient-to-br from-[#331417]/95 to-[#1d0f10]/95 border-rose-400/50 text-rose-50'
               : msg.vetoOverturned
                 ? 'bg-gradient-to-br from-[#2f230e]/95 to-[#172013]/95 border-amber-300/70 text-amber-50'
-                : 'bg-gradient-to-br from-[#281b0f]/94 to-[#181009]/95 border-amber-300/35 text-amber-50'
+                : msg.vetoAccepted
+                  ? 'bg-gradient-to-br from-[#1b291e]/95 to-[#151810]/95 border-emerald-400/50 text-emerald-50'
+                  : 'bg-gradient-to-br from-[#281b0f]/94 to-[#181009]/95 border-amber-300/35 text-amber-50'
           }`}
         >
-          {(vm || msg.vetoOverturned) && (
+          {(vm || msg.vetoOverturned || msg.vetoAccepted) && (
             <div className={`flex flex-wrap items-center gap-1.5 ${compact ? 'mb-1' : 'mb-1.5'}`}>
-              {vm && (
+              {vm && VerdictIcon && !msg.vetoAccepted && (
                 <span className={`inline-flex items-center gap-1 font-bold rounded-full border ${
                   compact ? 'text-[9px] px-1.5 py-0' : 'text-[10px] px-2 py-0.5'
                 } ${vm.cls}`}>
-                  <span>{vm.icon}</span>
+                  <VerdictIcon className="w-3 h-3 shrink-0" />
                   <span>{vm.label}</span>
+                </span>
+              )}
+              {msg.vetoAccepted && (
+                <span className="inline-flex items-center gap-1 text-[9.5px] font-bold px-2 py-0.5 rounded-full border bg-emerald-500/22 text-emerald-200 border-emerald-400/55">
+                  <Handshake className="w-3 h-3 shrink-0" />
+                  <span>وتو پذیرفته شد</span>
                 </span>
               )}
               {msg.vetoOverturned && (
                 <span className="inline-flex items-center gap-1 text-[9.5px] font-bold px-2 py-0.5 rounded-full border bg-amber-400/25 text-amber-100 border-amber-300/75">
-                  🔥 وتو شکسته شد!
+                  <Flame className="w-3 h-3 shrink-0" />
+                  <span>وتو شکسته شد!</span>
                 </span>
               )}
-              {!compact && domainLabel && (
-                <span className="text-[9.5px] text-stone-300/85 px-1.5 py-0.5 rounded-full bg-white/6 border border-white/10">
-                  {domainLabel}
+              {!compact && msg.domain === 'player' && (
+                <span className="inline-flex items-center gap-1 text-[9.5px] text-stone-300/85 px-1.5 py-0.5 rounded-full bg-white/6 border border-white/10">
+                  <Shield className="w-2.5 h-2.5 text-sky-300" />
+                  <span>حوزه شما</span>
+                </span>
+              )}
+              {!compact && msg.domain === 'king' && (
+                <span className="inline-flex items-center gap-1 text-[9.5px] text-stone-300/85 px-1.5 py-0.5 rounded-full bg-white/6 border border-white/10">
+                  <Crown className="w-2.5 h-2.5 text-amber-300" />
+                  <span>حوزه پادشاه</span>
                 </span>
               )}
               {typeof msg.respectDelta === 'number' && msg.respectDelta !== 0 && (
@@ -778,11 +892,11 @@ const DialogueCard: React.FC<{
             </div>
           )}
 
-          <p className="whitespace-pre-wrap">{msg.text}</p>
+          <p className="whitespace-pre-wrap">{renderRichText(msg.text)}</p>
 
           {!compact && msg.reasoning && (
-            <div className="mt-2 pt-1.5 border-t border-white/10 text-[11px] text-stone-300/88 flex items-start gap-1">
-              <span className="opacity-70">✦</span>
+            <div className="mt-2 pt-1.5 border-t border-white/10 text-[11px] text-stone-300/88 flex items-start gap-1.5">
+              <Sparkles className="w-3 h-3 text-amber-300/80 shrink-0 mt-0.5" />
               <span>{msg.reasoning}</span>
             </div>
           )}
@@ -791,7 +905,6 @@ const DialogueCard: React.FC<{
             <div className="mt-2.5 flex flex-wrap gap-1.5">
               {msg.actions.map((a, i) => {
                 const canFocus = a.focusX !== undefined && a.focusZ !== undefined;
-                const iconUrl = a.buildingId ? buildingIconUrl(a.buildingId) : null;
                 return (
                   <button
                     key={i}
@@ -807,13 +920,14 @@ const DialogueCard: React.FC<{
                         : 'bg-rose-500/18 border-rose-400/40 text-rose-200'
                     } ${canFocus ? 'hover:brightness-125 cursor-pointer' : 'cursor-default'}`}
                   >
-                    {iconUrl ? (
-                      <img src={iconUrl} alt="" className="w-4 h-4 rounded object-cover shrink-0" />
-                    ) : (
-                      <span>{a.icon}</span>
-                    )}
+                    <ActionThumb buildingId={a.buildingId} icon={a.icon} />
                     <span>{a.label}</span>
-                    {canFocus && <span className="text-[9.5px] opacity-80">↗ مشاهده</span>}
+                    {canFocus && (
+                      <span className="inline-flex items-center gap-0.5 text-[9.5px] opacity-85">
+                        <ArrowUpRight className="w-3 h-3" />
+                        <span>مشاهده</span>
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -823,13 +937,7 @@ const DialogueCard: React.FC<{
 
         {!compact && (
           <div className="flex items-center gap-1.5 text-[9.5px] text-stone-400/80 mt-0.5 px-1">
-            <span>سلطان فرهاد شاه • {fmtClock(msg.time)}</span>
-            {msg.modelUsed && (
-              <>
-                <span>•</span>
-                <span dir="ltr" className="opacity-80 font-mono text-[9px]">{msg.modelUsed}</span>
-              </>
-            )}
+            <span>سلطان فرهاد شاه</span>
           </div>
         )}
       </div>

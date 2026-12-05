@@ -307,7 +307,7 @@ function armyLogic(sim: Sim, t: Team, a: AiState, army: Unit[], kc: { x: number;
     const tk = sim.keepOf(best.id)!, c = sim.center(tk);
     sim.orderMove(fighters.map((u) => u.id), c.x, c.z, 'amove');
     if (best.human) {
-      sim.say(`⚠ ${t.name} با ${fighters.length} نیرو به سمت قلعه شما یورش آورد!`, 'bad');
+      sim.say(`${t.name} با ${fighters.length} نیرو به سمت قلعه شما یورش آورد!`, 'bad');
       sim.emit({ type: 'horn', x: kc.x, z: kc.z });
       sim.emit({ type: 'alert', x: kc.x, z: kc.z });
     }
@@ -388,7 +388,7 @@ export function diplomacyTick(sim: Sim) {
       if (ratio < 0.38 && Math.random() < 0.018 * P.aggr && sim.time > 420) {
         ai.rel[o.id] = o.rel[ai.id] = 'war';
         if (o.human) {
-          sim.say(`⚠ ${ai.name} پیمان صلح را شکست و اعلام جنگ کرد!`, 'bad');
+          sim.say(`${ai.name} پیمان صلح را شکست و اعلام جنگ کرد!`, 'bad');
           sim.emit({ type: 'horn', x: 0, z: 0 });
         }
       }
@@ -649,7 +649,7 @@ export function autoKingdomHook(sim: Sim, dt: number) {
   if (newEra > a.era) {
     a.era = newEra;
     const msg = `قلمرو خورشید وارد عصر «${ERA_NAMES[newEra]}» شد!`;
-    sim.say(`🏛 ${msg}`, 'good', 0);
+    sim.say(msg, 'good', 0);
     a.recentEvents.push(msg);
   }
 
@@ -866,14 +866,14 @@ function tickKingStroll(sim: Sim, a: SoloState) {
 /** Execute a structured royal decree inside the real 3D simulation! */
 export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedAction {
   const t = sim.teams[0];
-  if (!t || !t.alive) return { ok: false, label: 'قلمرو فعال نیست', icon: '⚠️' };
+  if (!t || !t.alive) return { ok: false, label: 'قلمرو فعال نیست', icon: 'alert' };
   const a = ensureSoloState(t);
 
   switch (action.type) {
     case 'build': {
       const def = BUILDINGS[action.building];
       if (!def || def.id === 'keep') {
-        return { ok: false, label: `ساختمان ناشناخته: ${action.building}`, icon: '⚠️' };
+        return { ok: false, label: `ساختمان ناشناخته: ${action.building}`, icon: 'alert' };
       }
       const n = Math.max(1, Math.min(4, Math.round(action.count ?? 1)));
       let built = 0;
@@ -886,7 +886,7 @@ export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedA
           built++;
           fx = b.x + def.fp[0] * 0.5;
           fz = b.z + def.fp[1] * 0.5;
-          sim.emit({ type: 'float', x: fx, z: fz, text: `📜 فرمان: ${def.name}`, color: '#fde68a' });
+          sim.emit({ type: 'float', x: fx, z: fz, text: `فرمان: ${def.name}`, color: '#fde68a' });
         } else {
           a.decreeQueue.unshift({ kind: 'build', id: def.id, addedAt: sim.time });
           queued++;
@@ -897,7 +897,7 @@ export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedA
         return {
           ok: true,
           label: `ساخت ${built > 1 ? `${built}× ` : ''}${def.name}${suffix}`,
-          icon: '🏗',
+          icon: 'hammer',
           buildingId: def.id,
           focusX: fx,
           focusZ: fz,
@@ -908,7 +908,7 @@ export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedA
         queued: true,
         label: `${def.name} در صف اولویت سازندگان قرار گرفت`,
         detail: 'پس از تأمین مصالح فوراً ساخته می‌شود',
-        icon: '📐',
+        icon: 'drafting',
         buildingId: def.id,
       };
     }
@@ -916,7 +916,7 @@ export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedA
     case 'recruit': {
       const def = UNITS[action.unit];
       if (!def || !def.train_at) {
-        return { ok: false, label: `واحد ناشناخته: ${action.unit}`, icon: '⚠️' };
+        return { ok: false, label: `واحد ناشناخته: ${action.unit}`, icon: 'alert' };
       }
       const n = Math.max(1, Math.min(8, Math.round(action.count ?? 2)));
       // Ensure required training building exists or is queued
@@ -943,12 +943,13 @@ export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedA
       const fz = trainer ? trainer.z + 1.5 : undefined;
       if (trained > 0) {
         if (fx !== undefined && fz !== undefined) {
-          sim.emit({ type: 'float', x: fx, z: fz, text: `⚔️ +${trained} ${def.name}`, color: '#93c5fd' });
+          sim.emit({ type: 'float', x: fx, z: fz, text: `+${trained} ${def.name}`, color: '#93c5fd' });
         }
         return {
           ok: true,
           label: `اعزام ${trained} ${def.name}${queued > 0 ? ` (+${queued} در صف)` : ''}`,
-          icon: def.icon,
+          icon: def.role === 'ranged' ? 'target' : def.role === 'siege' ? 'shield' : 'swords',
+          buildingId: def.train_at,
           focusX: fx,
           focusZ: fz,
         };
@@ -958,7 +959,8 @@ export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedA
         queued: true,
         label: `صف آموزش ${n} ${def.name} ثبت شد`,
         detail: hasTrainer ? 'پس از تأمین سلاح/طلا آموزش می‌بینند' : `ابتدا ${BUILDINGS[def.train_at]?.name || 'سربازخانه'} ساخته می‌شود`,
-        icon: def.icon,
+        icon: def.role === 'ranged' ? 'target' : def.role === 'siege' ? 'shield' : 'swords',
+        buildingId: def.train_at,
         focusX: fx,
         focusZ: fz,
       };
@@ -970,10 +972,10 @@ export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedA
       sim.calcStats(0);
       const tl = TAX_LEVELS[lvl];
       const k = sim.keepOf(0);
-      if (k) sim.emit({ type: 'float', x: k.x + 1.5, z: k.z + 1.5, text: `⚖️ مالیات: ${tl.name}`, color: '#fcd34d' });
+      if (k) sim.emit({ type: 'float', x: k.x + 1.5, z: k.z + 1.5, text: `مالیات: ${tl.name}`, color: '#fcd34d' });
       sim.say(`فرمان مالیاتی جدید صادر شد: سطح «${tl.name}».`, lvl >= 3 ? 'warn' : 'good', 0);
       a.recentEvents.push(`تغییر مالیات به ${tl.name}`);
-      return { ok: true, label: `مالیات ← ${tl.name}`, icon: '⚖️' };
+      return { ok: true, label: `مالیات ← ${tl.name}`, icon: 'scale' };
     }
 
     case 'ration': {
@@ -982,25 +984,25 @@ export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedA
       sim.calcStats(0);
       const rl = RATIONS[lvl];
       const k = sim.keepOf(0);
-      if (k) sim.emit({ type: 'float', x: k.x + 1.5, z: k.z + 2.5, text: `🍞 جیره: ${rl.name}`, color: '#86efac' });
+      if (k) sim.emit({ type: 'float', x: k.x + 1.5, z: k.z + 2.5, text: `جیره: ${rl.name}`, color: '#86efac' });
       sim.say(`جیره غذایی مردم به سطح «${rl.name}» تغییر یافت.`, lvl <= 1 ? 'warn' : 'good', 0);
       a.recentEvents.push(`تغییر جیره به ${rl.name}`);
-      return { ok: true, label: `جیره ← ${rl.name}`, icon: '🍞' };
+      return { ok: true, label: `جیره ← ${rl.name}`, icon: 'wheat' };
     }
 
     case 'trade': {
       const ri = RES_INFO[action.res];
-      if (!ri) return { ok: false, label: 'کالای ناشناخته', icon: '⚠️' };
+      if (!ri) return { ok: false, label: 'کالای ناشناخته', icon: 'alert' };
       if (countDone(sim, 0, 'market') === 0) {
         tryBuildSolo(sim, 'market', a);
-        return { ok: true, queued: true, label: 'بازار در دست احداث است', icon: '🏪', buildingId: 'market' };
+        return { ok: true, queued: true, label: 'بازار در دست احداث است', icon: 'store', buildingId: 'market' };
       }
       const qty = Math.max(5, Math.min(60, Math.round(action.qty / 5) * 5));
       const r = sim.trade(0, action.res, qty, action.action === 'buy');
       return {
         ok: r.ok,
         label: r.ok ? `${action.action === 'buy' ? 'خرید' : 'فروش'} ${qty} ${ri.name}` : r.msg,
-        icon: ri.icon,
+        icon: 'coins',
       };
     }
 
@@ -1013,7 +1015,7 @@ export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedA
         ok: true,
         queued: now === 0,
         label: now > 0 ? `احداث ${now} بخش حصار و برج${rem > 0 ? ` (+${rem} در صف)` : ''}` : `فرمان حصارکشی (${segs} بخش) صادر شد`,
-        icon: '🏰',
+        icon: 'castle',
         buildingId: 'roundtower',
         focusX: a.lastNewX,
         focusZ: a.lastNewZ,
@@ -1028,12 +1030,12 @@ export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedA
         return {
           ok: true,
           label: 'جشن بزرگ سلطنتی برگزار شد (+۱۰ رضایت)',
-          icon: '🎉',
+          icon: 'party',
           focusX: k ? k.x + 1.5 : undefined,
           focusZ: k ? k.z + 3.5 : undefined,
         };
       }
-      return { ok: false, label: 'طلای کافی برای جشن (۹۰ سکه) در خزانه نیست', icon: '💰' };
+      return { ok: false, label: 'طلای کافی برای جشن (۹۰ سکه) در خزانه نیست', icon: 'coins' };
     }
 
     case 'expand': {
@@ -1041,7 +1043,7 @@ export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedA
       return {
         ok,
         label: ok ? `مرزهای قلمرو گسترش یافت (شعاع ${t.territory})` : 'طلای کافی برای گسترش مرزها نیست',
-        icon: '🗺',
+        icon: 'map',
       };
     }
 
@@ -1049,12 +1051,12 @@ export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedA
       a.focus = action.focus;
       const lbl = FOCUS_LABELS[action.focus] || 'متوازن';
       sim.say(`راهبرد کلان شهر به «${lbl}» تغییر یافت.`, 'info', 0);
-      return { ok: true, label: `اولویت شهر ← ${lbl}`, icon: '🧭' };
+      return { ok: true, label: `اولویت شهر ← ${lbl}`, icon: 'compass' };
     }
 
     case 'parade': {
       const k = sim.keepOf(0);
-      if (!k) return { ok: false, label: 'ارگ یافت نشد', icon: '⚠️' };
+      if (!k) return { ok: false, label: 'ارگ یافت نشد', icon: 'alert' };
       const kc = sim.center(k);
       const soldiers = [...sim.U.values()].filter((u) => u.team === 0 && u.type !== 'peasant' && u.mode !== 'dead');
       soldiers.forEach((u, idx) => {
@@ -1070,8 +1072,8 @@ export function executeKingdomAction(sim: Sim, action: KingdomAction): ExecutedA
         }
       });
       sim.emit({ type: 'horn', x: kc.x, z: kc.z });
-      sim.emit({ type: 'float', x: kc.x, z: kc.z + 3.5, text: '🎺 رژه سلطنتی سپاه!', color: '#fbbf24' });
-      return { ok: true, label: `رژه ${soldiers.length} نیروی سلطنتی در میدان`, icon: '🎺', focusX: kc.x, focusZ: kc.z + 3.5 };
+      sim.emit({ type: 'float', x: kc.x, z: kc.z + 3.5, text: 'رژه سلطنتی سپاه!', color: '#fbbf24' });
+      return { ok: true, label: `رژه ${soldiers.length} نیروی سلطنتی در میدان`, icon: 'trumpet', focusX: kc.x, focusZ: kc.z + 3.5 };
     }
   }
 }

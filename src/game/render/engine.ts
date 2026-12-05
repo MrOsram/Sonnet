@@ -7,6 +7,86 @@ import type { Building, Sim, SimEvent, Unit } from '../sim';
 import { AssetLib, injectAnim, injectFlagWave } from './assets';
 import type { ModelEntry } from './assets';
 
+/** Rich curated medieval Persian/desert citizen tunic palette (applied ONLY to cloth via aMat.x mask). */
+const CITIZEN_TUNICS = [
+  0xefe3cb, // warm ivory linen
+  0x8ea67a, // olive sage
+  0xd17e56, // terracotta clay
+  0x6b88ae, // desert indigo
+  0xe0b55e, // saffron ochre
+  0x649a96, // dusty turquoise
+  0xb86866, // madder rose
+  0x9d7d99, // warm plum wool
+];
+
+/** Create a soft radial ambient-occlusion contact shadow texture for grounding humans onto desert sand. */
+function makeContactShadowTex(): THREE.CanvasTexture {
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = 64;
+  const g = cv.getContext('2d')!;
+  const rg = g.createRadialGradient(32, 32, 4, 32, 32, 30);
+  rg.addColorStop(0.0, 'rgba(20, 12, 5, 0.46)');
+  rg.addColorStop(0.55, 'rgba(20, 12, 5, 0.22)');
+  rg.addColorStop(1.0, 'rgba(20, 12, 5, 0.0)');
+  g.fillStyle = rg;
+  g.fillRect(0, 0, 64, 64);
+  const t = new THREE.CanvasTexture(cv);
+  t.needsUpdate = true;
+  return t;
+}
+
+/** Crisp drawn vector golden crown silhouette for canvas overlays (zero emoji!). */
+function drawVectorCrown(c: CanvasRenderingContext2D, cx: number, cy: number, size: number) {
+  const hw = size * 0.62;
+  const hh = size * 0.44;
+  c.save();
+  c.beginPath();
+  c.moveTo(cx - hw * 0.85, cy + hh * 0.72);
+  c.lineTo(cx - hw, cy - hh * 0.35);
+  c.lineTo(cx - hw * 0.42, cy + hh * 0.14);
+  c.lineTo(cx, cy - hh * 0.88);
+  c.lineTo(cx + hw * 0.42, cy + hh * 0.14);
+  c.lineTo(cx + hw, cy - hh * 0.35);
+  c.lineTo(cx + hw * 0.85, cy + hh * 0.72);
+  c.closePath();
+  const grad = c.createLinearGradient(cx, cy - hh, cx, cy + hh);
+  grad.addColorStop(0, '#fef08a');
+  grad.addColorStop(0.55, '#f59e0b');
+  grad.addColorStop(1, '#b45309');
+  c.fillStyle = grad;
+  c.fill();
+  c.strokeStyle = 'rgba(255, 251, 235, 0.85)';
+  c.lineWidth = Math.max(0.8, size * 0.075);
+  c.lineJoin = 'round';
+  c.stroke();
+  // Base royal band & center ruby dot
+  c.fillStyle = '#fde68a';
+  c.fillRect(cx - hw * 0.82, cy + hh * 0.44, hw * 1.64, Math.max(1.4, size * 0.14));
+  c.fillStyle = '#e11d48';
+  c.beginPath();
+  c.arc(cx, cy + hh * 0.12, Math.max(1.0, size * 0.095), 0, Math.PI * 2);
+  c.fill();
+  c.restore();
+}
+
+/** Crisp vector ladder glyph for scaled siege walls (zero emoji!). */
+function drawVectorLadder(c: CanvasRenderingContext2D, cx: number, cy: number, h = 11) {
+  const hw = 3.2;
+  c.save();
+  c.strokeStyle = '#fde047';
+  c.lineWidth = 1.5;
+  c.lineCap = 'round';
+  c.beginPath();
+  c.moveTo(cx - hw, cy - h); c.lineTo(cx - hw, cy);
+  c.moveTo(cx + hw, cy - h); c.lineTo(cx + hw, cy);
+  for (let i = 1; i <= 3; i++) {
+    const ry = cy - (h * i) / 4;
+    c.moveTo(cx - hw, ry); c.lineTo(cx + hw, ry);
+  }
+  c.stroke();
+  c.restore();
+}
+
 export interface Quality { shadow: number; pixel: number; maxDist: number; aa: boolean; shadows: boolean; lights: number }
 export const QUALITY: Record<string, Quality> = {
   low: { shadow: 1024, pixel: 1, maxDist: 66, aa: false, shadows: false, lights: 0 },
@@ -214,6 +294,7 @@ export class Engine {
   horseMesh!: THREE.InstancedMesh;
   warhorseMesh!: THREE.InstancedMesh;
   siegeMeshes = new Map<string, THREE.InstancedMesh>();
+  unitShadows!: THREE.InstancedMesh;
   teamDots!: THREE.InstancedMesh;
   rings!: THREE.InstancedMesh;
   arrows!: THREE.InstancedMesh;
@@ -385,8 +466,21 @@ export class Engine {
     this.firePots = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.11, 0), new THREE.MeshStandardMaterial({ color: 0x3b1800, emissive: 0xff5a00, emissiveIntensity: 3.0 }), 48);
     this.firePots.count = 0; this.firePots.frustumCulled = false;
 
+    // Soft ground ambient-occlusion contact shadows beneath every alive human & horse
+    const shGeo = new THREE.PlaneGeometry(0.68, 0.68).rotateX(-Math.PI / 2);
+    const shMat = new THREE.MeshBasicMaterial({
+      map: makeContactShadowTex(),
+      transparent: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+    });
+    this.unitShadows = new THREE.InstancedMesh(shGeo, shMat, 1100);
+    this.unitShadows.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.unitShadows.count = 0; this.unitShadows.frustumCulled = false; this.unitShadows.renderOrder = 2;
+
     // Subtle ground faction ring beneath soldiers for effortless RTS readability
-    const dotGeo = new THREE.RingGeometry(0.12, 0.165, 12).rotateX(-Math.PI / 2);
+    const dotGeo = new THREE.RingGeometry(0.12, 0.165, 16).rotateX(-Math.PI / 2);
     this.teamDots = new THREE.InstancedMesh(dotGeo, new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.42, depthWrite: false }), 700);
     this.teamDots.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(700 * 3), 3);
     this.teamDots.count = 0; this.teamDots.frustumCulled = false; this.teamDots.renderOrder = 3;
@@ -403,7 +497,7 @@ export class Engine {
     this.selBox = new THREE.LineSegments(this.selBoxGeo, new THREE.LineBasicMaterial({ color: 0xffe08a }));
     this.selBox.visible = false; this.selBox.frustumCulled = false;
 
-    this.scene.add(this.arrows, this.fireArrows, this.bolts, this.stones, this.firePots, this.teamDots, this.rings, this.selBox);
+    this.scene.add(this.arrows, this.fireArrows, this.bolts, this.stones, this.firePots, this.unitShadows, this.teamDots, this.rings, this.selBox);
   }
 
   buildBirds() {
@@ -1200,7 +1294,7 @@ export class Engine {
     const sim = this.sim;
     const counts = new Map<string, number>();
     const siegeCounts = new Map<string, number>();
-    let horses = 0, warhorses = 0, dots = 0;
+    let horses = 0, warhorses = 0, dots = 0, shadows = 0;
     for (const m of this.unitMeshes.values()) m.count = 0;
     const maxD2 = (this.q.maxDist + this.dist) ** 2, sph = new THREE.Sphere();
     const cam = this.camera.position;
@@ -1213,15 +1307,35 @@ export class Engine {
       if (!this.fr.intersectsSphere(sph)) continue;
 
       const tCol = _tmp.set(TEAM_COLORS[u.team]);
-      _c.set(0xffffff).lerp(tCol, def.role === 'civil' ? 0.1 : 0.34);
-      if (u.mode === 'dead') _c.multiplyScalar(0.8);
+      const isKing = u.type === 'king';
       const fall = Math.min(1, u.deadT / 0.85), amp = u.mv > 0 ? 1 : 0;
+
+      // Cloth-only instance color (skin, hair, leather, wood, steel & gold stay pure via aMat.x mask!)
+      if (isKing) {
+        _c.set(0xffffff);
+      } else if (def.body === 'peasant') {
+        _c.set(CITIZEN_TUNICS[Math.abs(u.id * 3) % CITIZEN_TUNICS.length]);
+      } else {
+        _c.set(0xffffff).lerp(tCol, def.role === 'civil' ? 0.14 : 0.30);
+      }
+
+      const ti = Math.floor(u.z) * sim.N + Math.floor(u.x);
+      const onWall = sim.occ[ti] && BUILDINGS[sim.B.get(sim.occ[ti])?.type || '']?.kind === 'wall' ? 0.92 : 0;
+
+      // Soft ambient-occlusion ground contact shadow beneath ALL alive humans & horses (including peasants!)
+      if (u.mode !== 'dead' && !def.mesh && shadows < 1100) {
+        const sx = isKing ? 1.48 : def.horse ? 1.45 : 0.96;
+        const sz = def.horse ? 2.15 : sx;
+        _p.set(u.x, y + onWall + 0.022, u.z);
+        _q.setFromAxisAngle(_up, def.horse ? u.face : 0);
+        _m.compose(_p, _q, _s.set(sx, 1, sz));
+        this.unitShadows.setMatrixAt(shadows++, _m);
+      }
 
       // Subtle faction ground disc beneath alive military units (regal gold halo for the King)
       if (u.mode !== 'dead' && def.role !== 'civil' && dots < 700) {
-        const isKing = u.type === 'king';
-        const ds = isKing ? 2.15 : def.role === 'siege' ? 3.2 : def.horse ? 1.8 : 1.15;
-        _m.compose(_p.set(u.x, y + 0.035, u.z), _q.identity(), _s.set(ds, 1, ds));
+        const ds = isKing ? 2.3 : def.role === 'siege' ? 3.2 : def.horse ? 1.8 : 1.15;
+        _m.compose(_p.set(u.x, y + onWall + 0.036, u.z), _q.identity(), _s.set(ds, 1, ds));
         this.teamDots.setMatrixAt(dots, _m);
         this.teamDots.setColorAt(dots, isKing ? KING_GOLD_COL : tCol);
         dots++;
@@ -1250,17 +1364,15 @@ export class Engine {
       const body = this.unitMeshes.has(def.body) ? def.body : 'peasant';
       const mesh = this.unitMeshes.get(body)!, n = counts.get(body) || 0;
       if (n >= (this.unitCap.get(body) || 0)) continue;
-      // Lift wall-climbing assassins & ladder climbers visually up onto the rampart!
-      const ti = Math.floor(u.z) * sim.N + Math.floor(u.x);
-      const onWall = sim.occ[ti] && BUILDINGS[sim.B.get(sim.occ[ti])?.type || '']?.kind === 'wall' ? 0.92 : 0;
-      const isKing = u.type === 'king';
-      const sc = isKing ? 2.55 : def.horse ? 1.85 : 2.15;
-      const yy = y + onWall + (def.horse ? 0.31 * 1.85 : 0);
+      // Subtle organic human height variation so townsfolk feel like real individuals
+      const hVar = isKing ? 1.0 : 0.96 + ((Math.abs(u.id * 7) % 5) * 0.022);
+      const sc = isKing ? 2.62 : def.horse ? 1.88 : 2.20 * hVar;
+      const yy = y + onWall + (def.horse ? 0.31 * 1.88 : 0);
       _p.set(u.x, yy, u.z);
       _q.setFromAxisAngle(_up, u.face);
       _m.compose(_p, _q, _s.set(sc, sc, sc));
       mesh.setMatrixAt(n, _m);
-      mesh.setColorAt(n, isKing ? _c.set(0xffe08a) : _c);
+      mesh.setColorAt(n, _c);
       (mesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).setXYZW(n, u.phase % 1, u.st, amp, fall);
       counts.set(body, n + 1);
 
@@ -1295,6 +1407,8 @@ export class Engine {
     this.warhorseMesh.count = warhorses; this.warhorseMesh.instanceMatrix.needsUpdate = true;
     if (this.warhorseMesh.instanceColor) this.warhorseMesh.instanceColor.needsUpdate = true;
     (this.warhorseMesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).needsUpdate = true;
+
+    this.unitShadows.count = shadows; this.unitShadows.instanceMatrix.needsUpdate = true;
 
     this.teamDots.count = dots; this.teamDots.instanceMatrix.needsUpdate = true;
     if (this.teamDots.instanceColor) this.teamDots.instanceColor.needsUpdate = true;
@@ -1519,8 +1633,7 @@ export class Engine {
         bar(p.sx, p.sy, 46, b.prog < 1 ? b.prog : b.hp / b.maxHp, b.prog < 1 ? '#facc15' : b.team === 0 ? '#4ade80' : sim.allied(0, b.team) ? '#60a5fa' : '#f87171');
       }
       if (scaled) {
-        c.font = 'bold 11px sans-serif'; c.textAlign = 'center';
-        c.fillStyle = '#fde047'; c.fillText('🪜', p.sx, p.sy - 6);
+        drawVectorLadder(c, p.sx, p.sy - 4, 10);
       }
     }
 
@@ -1565,19 +1678,17 @@ export class Engine {
       }
     }
 
-    // Subtle floating golden crown marker above the living AI King (never intrusive!)
+    // Subtle floating golden vector crown marker above the living AI King (crisp path, zero emoji!)
     if (!this.previewMode && sim.teams.length === 1) {
       for (const u of sim.U.values()) {
         if (u.type !== 'king' || u.mode === 'dead') continue;
-        const bob = Math.sin(this.time * 2.6) * 0.09;
-        const p = this.project(u.x, sim.groundY(u.x, u.z) + 1.9 + bob, u.z);
+        const bob = Math.sin(this.time * 2.6) * 0.08;
+        const p = this.project(u.x, sim.groundY(u.x, u.z) + 2.02 + bob, u.z);
         if (p.ok && this.dist < 62) {
           c.save();
-          c.font = '15px Vazirmatn, Tahoma, sans-serif';
-          c.textAlign = 'center';
           c.shadowColor = 'rgba(251, 191, 36, 0.85)';
-          c.shadowBlur = 10;
-          c.fillText('👑', p.sx, p.sy);
+          c.shadowBlur = 9;
+          drawVectorCrown(c, p.sx, p.sy, 13);
           c.restore();
         }
         break;
@@ -1593,15 +1704,16 @@ export class Engine {
         if (b.t >= b.max) { this.bubbles.splice(i, 1); continue; }
         const u = sim.U.get(b.unitId);
         if (u && u.mode !== 'dead') { b.x = u.x; b.z = u.z; }
-        const lift = b.isKing ? 2.55 : 1.75;
+        const lift = b.isKing ? 2.62 : 1.78;
         const p = this.project(b.x, sim.groundY(b.x, b.z) + lift, b.z);
         if (!p.ok || p.sx < 24 || p.sx > this.w - 24 || p.sy < 38 || p.sy > this.h - 46) continue;
         const fade = b.t < 0.35 ? b.t / 0.35 : b.t > b.max - 0.7 ? Math.max(0, (b.max - b.t) / 0.7) : 1;
         c.save();
         c.direction = 'rtl';
         c.font = b.isKing ? '600 11.5px Vazirmatn, Tahoma, sans-serif' : '500 10.5px Vazirmatn, Tahoma, sans-serif';
-        const lineText = b.isKing ? `👑 ${b.text}` : `${b.text}`;
-        const tw = Math.min(240, c.measureText(lineText).width + 20);
+        const lineText = b.text;
+        const iconPad = b.isKing ? 18 : 0;
+        const tw = Math.min(252, c.measureText(lineText).width + 20 + iconPad);
         const th = b.isKing ? 26 : 22;
         const bx = Math.min(this.w - tw - 10, Math.max(10, p.sx - tw / 2));
         const by = Math.max(14, p.sy - th - 6);
@@ -1627,10 +1739,13 @@ export class Engine {
         c.lineTo(px, by + th + 5);
         c.closePath();
         c.fill();
+        if (b.isKing) {
+          drawVectorCrown(c, bx + tw - 14, by + th / 2 - 0.5, 10);
+        }
         c.fillStyle = b.isKing ? '#fef3c7' : '#f5ece0';
         c.textAlign = 'center';
         c.textBaseline = 'middle';
-        c.fillText(lineText, bx + tw / 2, by + th / 2 + 0.5, tw - 14);
+        c.fillText(lineText, bx + (tw - iconPad) / 2, by + th / 2 + 0.5, tw - 14 - iconPad);
         c.restore();
       }
     }

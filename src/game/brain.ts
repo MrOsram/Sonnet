@@ -29,6 +29,7 @@ export interface ChatMessage {
   reasoning?: string;
   actions?: ExecutedAction[];
   vetoOverturned?: boolean;
+  vetoAccepted?: boolean;
   respectDelta?: number;
   modelUsed?: string;
   viaFallback?: boolean;
@@ -67,12 +68,32 @@ export interface BrainReplyResult {
   respectDelta: number;
   reasoning?: string;
   vetoOverturned?: boolean;
+  vetoAccepted?: boolean;
   kingBubble?: string;
   actions: KingdomAction[];
   citizens: CitizenLine[];
   newPendingVeto?: PendingVeto | null; // null clears pending veto, undefined leaves unchanged
   modelUsed: string;
   viaFallback: boolean;
+}
+
+export type PromptIconKey =
+  | 'brain'
+  | 'party'
+  | 'chart'
+  | 'handshake'
+  | 'swords'
+  | 'scale'
+  | 'castle'
+  | 'wheat'
+  | 'trumpet'
+  | 'scroll';
+
+export interface SuggestedPrompt {
+  icon: PromptIconKey;
+  label: string;
+  text: string;
+  tag: 'player' | 'king' | 'logic';
 }
 
 export interface BrainSerialized {
@@ -131,7 +152,10 @@ function buildChatSystemPrompt(
   pendingVeto: PendingVeto | null,
 ): string {
   const vetoNote = pendingVeto
-    ? `\n⚠️ وتوی باز (در حال بحث): بازیکن قبلاً پیشنهاد «${pendingVeto.topic}» را داده بود و تو آن را به این دلیل وتو کردی: «${pendingVeto.reason}». اگر در پیام جدید دلیل منطقی، محاسبه اقتصادی واقعی، یا معامله/مصالحه منصفانه‌ای ارائه داد (مثلاً افزایش مالیات همراه با بالا بردن جیره یا جشن، یا ساخت نانوایی)، شجاعانه وتو را بشکن و APPROVED یا COMPROMISE بده و vetoOverturned: true بگذار! اما اگر فقط لجبازی یا دستور بی‌منطق داد، محترمانه اما قاطع روی وتو بمان.`
+    ? `\n[وتوی باز در حال بحث]: بازیکن قبلاً پیشنهاد «${pendingVeto.topic}» را داده بود و تو آن را به این دلیل وتو کردی: «${pendingVeto.reason}».
+  - اگر بازیکن وتوی تو را پذیرفت یا از پیشنهادش صرف‌نظر/منصرف شد (مثلاً گفت حق با شماست، قبوله، می‌پذیرم، صرف‌نظر می‌کنم، بی‌خیال)، با وقار تشکر کن، verdict: "DISCUSS"، vetoAccepted: true و respectDelta: +4 بگذار و actions را خالی [] بگذار.
+  - اگر دلیل منطقی، محاسبه اقتصادی واقعی، یا معامله/مصالحه منصفانه‌ای ارائه داد (مثلاً افزایش مالیات همراه با بالا بردن جیره یا جشن، یا ساخت نانوایی)، شجاعانه وتو را بشکن و APPROVED یا COMPROMISE بده و vetoOverturned: true بگذار!
+  - اما اگر فقط لجبازی یا دستور بی‌منطق داد، محترمانه اما قاطع روی وتو بمان (verdict: "VETOED").`
     : '';
 
   return `تو «سلطان فرهاد شاه»، پادشاه هوشمند، باوقار، عادل و مستقل «قلمرو خورشید» در یک دنیای سه‌بعدی زنده و آرام در دل بیابان هستی. هیچ دشمن یا پادشاهی دیگری در نقشه نیست؛ این تنها سرزمین زنده در مرکز نقشه است و شهروندان به‌طور خودکار در حال ساختن و زندگی در آن هستند.
@@ -167,6 +191,7 @@ ${formatSnapshotForPrompt(snap)}
   "respectDelta": عدد صحیح بین -8 و +10,
   "reasoning": "یک جمله خیلی کوتاه درباره دلیل کلیدی تصمیم (مثلاً: رضایت ۵۴٪ تحمل مالیات سنگین را ندارد)",
   "vetoOverturned": false,
+  "vetoAccepted": false,
   "vetoTopic": "اگر VETOED است عنوان کوتاه پیشنهاد ردشده، وگرنه رشته خالی",
   "kingBubble": "جمله کوتاه ۴ تا ۸ کلمه‌ای برای حباب بالای سر پادشاه در دنیای سه‌بعدی",
   "actions": [ ... فقط اگر APPROVED یا COMPROMISE است! در حالت VETOED یا DISCUSS خالی [] باشد ... ],
@@ -304,6 +329,67 @@ function hasStrongLogic(txt: string): { score: number; offersTradeoff: boolean; 
   return { score, offersTradeoff, mentionsFestival, mentionsRationUp, mentionsTemp, isRude };
 }
 
+/** Normalize Persian text (unify Arabic yeh/kaf, fold ZWNJ & punctuation to single spaces). */
+function normalizeFa(txt: string): string {
+  return txt
+    .replace(/[\u064a\u0649]/g, 'ی')
+    .replace(/\u0643/g, 'ک')
+    .replace(/\u0629/g, 'ه')
+    .replace(/[\u200c\u200d.,،؛:!؟?()«»"'\-—–]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * True when the player is genuinely accepting/conceding the King's open veto
+ * (NOT making a counter-argument, compromise deal, or asking the King to cancel his veto).
+ */
+export function isAcceptingVeto(txt: string): boolean {
+  const n = normalizeFa(txt);
+  if (!n) return false;
+  // Asking the KING to cancel/lift the veto or accept player's proposal is NOT accepting the veto
+  if (/وتو.{0,14}(لغو|بردار|بشکن|حذف|پس بگیر)|لغو\s+وتو|برداشتن\s+وتو|شکستن\s+وتو/.test(n)) return false;
+  if (/^(قبول|تایید|تأیید)\s+کن/.test(n)) return false;
+  // Counter-arguments / conditional compromises keep the debate open
+  const hasCounter =
+    /(اما|ولی|ولیکن|با این حال|به شرط|در عوض|در مقابل|جبران|موقت|حداقل|یک پله|نصفش|اجرا کنیم|انجام بدیم|زیادش کن|کمش کن|چون|زیرا|به دلیل|برای اینکه|اگر نکن|در کنارش|همراهش|مصالحه)/.test(
+      n,
+    );
+  if (hasCounter) return false;
+  return /(درست می ?فرمایید|درست می ?فرمائید|درست می ?گی|درست می ?گویید|راست می ?گی|راست می ?گویید|حق با شما|حق با تو|صرف نظر|منصرف|پشیمان|پشیمون|بی ?خیال|ولش کن|فراموشش کن|کوتاه می ?آی|کوتاه می ?ام|عقب نشینی|عقب می ?کشم|می ?پذیرم|پذیرفتم|پذیرش وتو|وتو.{0,14}(قبول|پذیر|محترم|درست)|قبوله|قبول دارم|قبول می ?کنم|قبول کردم|قبول است|قبول شد|احترام می ?گذار|احترام می ?ذار|موافقم|لغوش کن|پیشنهادم.{0,12}لغو|حذفش کن|^(باشه|چشم|بله چشم|بسیار خب|خیلی خب|خوب|حله|اوکی|باشه پس|قبول)(\s|$))/.test(
+    n,
+  );
+}
+
+/** Infer the primary KingdomAction behind a vetoed proposal so offline persuasion can still execute it. */
+function inferActionFromText(txt: string, snap: KingdomSnapshot): KingdomAction | null {
+  const n = normalizeFa(txt);
+  if (/مالیات|خراج/.test(n)) {
+    if (/زیاد|بالا|افزایش|بیشتر|سنگین|سخت|اضافه/.test(n)) {
+      return { type: 'tax', level: /سخت|حداکثر|خیلی/.test(n) ? 4 : Math.min(4, Math.max(3, snap.taxLevel + 1)) };
+    }
+    if (/کم|پایین|کاهش|بخشش|صفر|بردار|معاف|حذف/.test(n)) {
+      return { type: 'tax', level: /بخشش|صفر|معاف|حذف/.test(n) ? 0 : Math.max(0, snap.taxLevel - 1) };
+    }
+  }
+  if (/جیره|سهمیه/.test(n) || (/غذا/.test(n) && /کم|کاهش|قطع|زیاد|افزایش|دوبرابر|نیمه/.test(n))) {
+    if (/قطع|صفر|نصف|نیمه|کم|پایین|کاهش|صرفه/.test(n)) {
+      return { type: 'ration', level: /قطع|صفر|هیچی/.test(n) ? 0 : Math.max(0, Math.min(1, snap.rationLevel - 1)) };
+    }
+    if (/دوبرابر|زیاد|بالا|افزایش|بیشتر|اضافه/.test(n)) {
+      return { type: 'ration', level: /دوبرابر|حداکثر/.test(n) ? 4 : Math.min(4, Math.max(3, snap.rationLevel + 1)) };
+    }
+  }
+  if (/جشن|مراسم|سور/.test(n)) return { type: 'festival' };
+  if (/کلیسای جامع/.test(n)) return { type: 'build', building: 'cathedral', count: 1 };
+  if (/کلیسا/.test(n)) return { type: 'build', building: 'church', count: 1 };
+  if (/میخانه/.test(n)) return { type: 'build', building: 'inn', count: 1 };
+  if (/رژه/.test(n)) return { type: 'parade' };
+  if (/حصار|دیوار/.test(n)) return { type: 'fortify', segments: 8 };
+  if (/گسترش|مرز/.test(n)) return { type: 'expand' };
+  return null;
+}
+
 function localFallbackReply(
   text: string,
   snap: KingdomSnapshot,
@@ -312,10 +398,25 @@ function localFallbackReply(
 ): BrainReplyResult {
   const t = text.trim();
   const logic = hasStrongLogic(t);
-  const baseMeta = { modelUsed: 'شورای داخلی (آفلاین)', viaFallback: true };
+  const baseMeta = { modelUsed: 'داخلی', viaFallback: true };
+
+  // 0) Player gracefully accepts / withdraws an active PENDING VETO (checked FIRST so ZWNJ/variants never stick!)
+  if (pendingVeto && isAcceptingVeto(t)) {
+    return {
+      reply: `از سعه صدر و احترام شما به مصالح مردم درباره «${pendingVeto.topic}» سپاسگزارم نایب‌السلطنه. وتو بسته شد و اتحاد ما دو نفر ستون این قلمرو است. چه طرح دیگری برای آبادی شهر دارید؟`,
+      verdict: 'DISCUSS', domain: 'shared', mood: 'خوشحال', respectDelta: 4,
+      reasoning: 'پذیرش محترمانه وتو (+۴ احترام)',
+      vetoAccepted: true,
+      kingBubble: 'همدلی ما مایه شکوه شهر است.',
+      actions: [],
+      citizens: [{ role: 'worker', speaker: pick(CITIZEN_NAMES.worker), text: 'پادشاه و نایب‌السلطنه هم‌دل هستند!' }],
+      newPendingVeto: null,
+      ...baseMeta,
+    };
+  }
 
   // 1) Check if player is arguing to overturn an active PENDING VETO!
-  if (pendingVeto && !/سلام|درود|گزارش|وضعیت|بی‌خیال|لغو|باشه حق با تو|قبوله|صرف نظر/.test(t)) {
+  if (pendingVeto && !/^(سلام|درود|گزارش|وضعیت)/.test(normalizeFa(t))) {
     if (logic.isRude) {
       return {
         reply: `نایب‌السلطنه، با تندی و امر بی‌منطق نمی‌توان وتوی تاج‌وتخت را شکست! درباره «${pendingVeto.topic}» اگر استدلال اقتصادی یا راهکار جبرانی برای مردم دارید بفرمایید، وگرنه رأی من پابرجاست.`,
@@ -330,8 +431,9 @@ function localFallbackReply(
 
     const threshold = respect >= 65 ? 2.2 : 3.0;
     const neededNow = pendingVeto.attempts >= 1 ? threshold - 0.7 : threshold;
-    if (logic.score >= neededNow && pendingVeto.requestedAction) {
-      const actions: KingdomAction[] = [pendingVeto.requestedAction];
+    if (logic.score >= neededNow) {
+      const targetAct = pendingVeto.requestedAction ?? inferActionFromText(`${pendingVeto.proposalText} ${pendingVeto.topic}`, snap);
+      const actions: KingdomAction[] = targetAct ? [targetAct] : [];
       let dealNote = '';
       if (logic.mentionsFestival && snap.gold >= 90) {
         actions.push({ type: 'festival' });
@@ -339,7 +441,7 @@ function localFallbackReply(
       } else if (logic.mentionsRationUp && snap.rationLevel < 4 && snap.food >= 35) {
         actions.push({ type: 'ration', level: Math.min(4, snap.rationLevel + 1) });
         dealNote = ' هم‌زمان جیره غذایی مردم را یک پله بالا می‌برم تا فشار جبران شود.';
-      } else if (pendingVeto.requestedAction.type === 'tax' && pendingVeto.requestedAction.level >= 3 && !logic.offersTradeoff) {
+      } else if (targetAct?.type === 'tax' && targetAct.level >= 3 && !logic.offersTradeoff) {
         // Smart compromise: raise by 1 step instead of jumping to harsh
         const stepLvl = Math.min(3, snap.taxLevel + 1);
         actions[0] = { type: 'tax', level: stepLvl };
@@ -368,7 +470,7 @@ function localFallbackReply(
       };
     }
 
-    if (/چرا|مالیات|جیره|جشن|کلیسا|قبول کن|تأیید|تایید|خواهش|لازمه/.test(t) && t.length < 70) {
+    if (/چرا|مالیات|جیره|جشن|کلیسا|قبول کن|تأیید|تایید|خواهش|لازمه|وتو/.test(normalizeFa(t)) && t.length < 70) {
       return {
         reply: `هنوز دلیل محکمی نشنیدم نایب‌السلطنه. الان رضایت مردم ${snap.popularity}٪، خزانه ${snap.gold} طلا و غذا ${snap.food} واحد است. اگر می‌خواهید وتوی «${pendingVeto.topic}» را بردارم، توضیح دهید چه سودی دارد و چطور فشار روی مردم را جبران می‌کنید (مثلاً با جیره بیشتر، جشن، یا اجرای موقت).`,
         verdict: 'VETOED', domain: 'king', mood: 'متفکر', respectDelta: -1,
@@ -379,18 +481,6 @@ function localFallbackReply(
         ...baseMeta,
       };
     }
-  }
-
-  // Player gracefully accepts king's veto
-  if (pendingVeto && /بی‌خیال|لغو|باشه حق با تو|قبوله|صرف نظر|درست میگی/.test(t)) {
-    return {
-      reply: `از سعه صدر و احترام شما به مصالح مردم سپاسگزارم نایب‌السلطنه. اتحاد ما دو نفر ستون این قلمرو است. چه طرح دیگری برای آبادی شهر دارید؟`,
-      verdict: 'DISCUSS', domain: 'shared', mood: 'خوشحال', respectDelta: 4,
-      reasoning: 'پذیرش محترمانه وتو (+۴ احترام)',
-      kingBubble: 'همدلی ما مایه شکوه شهر است.',
-      actions: [], citizens: [], newPendingVeto: null,
-      ...baseMeta,
-    };
   }
 
   // 2) KING'S DOMAIN — TAXES (High veto chance unless justified!)
@@ -1037,10 +1127,11 @@ export class KingBrain {
     );
 
     let result: BrainReplyResult | null = null;
+    const playerAcceptedVeto = Boolean(this.pendingVeto && isAcceptingVeto(clean));
     if (raw) {
       const parsed = extractJSON(raw.content);
       if (parsed && typeof parsed.reply === 'string' && parsed.reply.trim()) {
-        const verdict: Verdict =
+        let verdict: Verdict =
           parsed.verdict === 'APPROVED' || parsed.verdict === 'VETOED' || parsed.verdict === 'COMPROMISE' || parsed.verdict === 'DISCUSS'
             ? parsed.verdict
             : 'DISCUSS';
@@ -1048,16 +1139,39 @@ export class KingBrain {
           parsed.domain === 'player' || parsed.domain === 'king' || parsed.domain === 'shared'
             ? parsed.domain
             : 'shared';
-        const actions = verdict === 'APPROVED' || verdict === 'COMPROMISE' ? sanitizeActions(parsed.actions) : [];
-        const respectDelta = Math.max(-8, Math.min(10, Math.round(Number(parsed.respectDelta) || 0)));
-        const vetoOverturned = Boolean(parsed.vetoOverturned && this.pendingVeto && (verdict === 'APPROVED' || verdict === 'COMPROMISE'));
+        let actions = verdict === 'APPROVED' || verdict === 'COMPROMISE' ? sanitizeActions(parsed.actions) : [];
+        let respectDelta = Math.max(-8, Math.min(10, Math.round(Number(parsed.respectDelta) || 0)));
+        const vetoAccepted = Boolean(
+          this.pendingVeto &&
+          (parsed.vetoAccepted === true || (playerAcceptedVeto && !parsed.vetoOverturned && actions.length === 0)),
+        );
+        const actionMatchesVeto = Boolean(
+          this.pendingVeto?.requestedAction &&
+          actions.some((a) => a.type === this.pendingVeto!.requestedAction!.type),
+        );
+        const vetoOverturned = Boolean(
+          !vetoAccepted &&
+          this.pendingVeto &&
+          (verdict === 'APPROVED' || verdict === 'COMPROMISE') &&
+          (parsed.vetoOverturned === true || actionMatchesVeto || (hasStrongLogic(clean).score >= 2 && domain === 'king')),
+        );
+        let reasoning = typeof parsed.reasoning === 'string' ? parsed.reasoning.trim().slice(0, 120) : undefined;
         let newPendingVeto: PendingVeto | null | undefined = undefined;
-        if (verdict === 'VETOED') {
+        if (vetoAccepted) {
+          // Player accepted/withdrew the King's veto — ALWAYS clear pendingVeto and never double-count VETOED!
+          if (verdict === 'VETOED') verdict = 'DISCUSS';
+          actions = [];
+          respectDelta = Math.max(3, respectDelta);
+          if (!reasoning) reasoning = 'پذیرش محترمانه وتو (+۴ احترام)';
+          newPendingVeto = null;
+        } else if (verdict === 'VETOED') {
+          const inferred = inferActionFromText(clean, snap);
+          const sameDebate = Boolean(this.pendingVeto && (!inferred || inferred.type === this.pendingVeto.requestedAction?.type));
           newPendingVeto = {
-            topic: String(parsed.vetoTopic || clean.slice(0, 42)),
-            proposalText: clean,
-            requestedAction: null,
-            reason: String(parsed.reasoning || 'وتوی تاج‌وتخت'),
+            topic: String(parsed.vetoTopic || (sameDebate ? this.pendingVeto?.topic : '') || clean.slice(0, 42)),
+            proposalText: sameDebate && this.pendingVeto ? this.pendingVeto.proposalText : clean,
+            requestedAction: inferred ?? (sameDebate ? this.pendingVeto?.requestedAction ?? null : null),
+            reason: String(parsed.reasoning || (sameDebate ? this.pendingVeto?.reason : '') || 'وتوی تاج‌وتخت'),
             askedAt: Date.now(),
             attempts: this.pendingVeto ? this.pendingVeto.attempts + 1 : 0,
           };
@@ -1068,10 +1182,11 @@ export class KingBrain {
           reply: parsed.reply.trim(),
           verdict,
           domain,
-          mood: clampMood(parsed.mood, this.mood),
+          mood: clampMood(parsed.mood, vetoAccepted ? 'خوشحال' : this.mood),
           respectDelta,
-          reasoning: typeof parsed.reasoning === 'string' ? parsed.reasoning.trim().slice(0, 120) : undefined,
+          reasoning,
           vetoOverturned,
+          vetoAccepted,
           kingBubble: typeof parsed.kingBubble === 'string' ? parsed.kingBubble.trim().slice(0, 62) : undefined,
           actions,
           citizens: toCitizenLines(parsed.citizens),
@@ -1108,6 +1223,7 @@ export class KingBrain {
       reasoning: result.reasoning,
       actions: executed.length ? executed : undefined,
       vetoOverturned: result.vetoOverturned,
+      vetoAccepted: result.vetoAccepted,
       respectDelta: result.respectDelta,
       modelUsed: result.modelUsed,
       viaFallback: result.viaFallback,
@@ -1173,39 +1289,43 @@ export class KingBrain {
   }
 
   /** Contextual quick-prompt chips that immediately demonstrate equal power + veto & persuasion! */
-  getSuggestedPrompts(snap: KingdomSnapshot): { label: string; text: string; tag: 'player' | 'king' | 'logic' }[] {
+  getSuggestedPrompts(snap: KingdomSnapshot): SuggestedPrompt[] {
     if (this.pendingVeto) {
       return [
         {
-          label: '🧠 استدلال + جیره جبرانی',
+          icon: 'brain',
+          label: 'استدلال + جیره جبرانی',
           text: `مالیات و خزانه برای رشد شهر ضروری است؛ این تصمیم را موقت اجرا کنیم و در عوض جیره مردم را بیشتر کنیم تا رضایتشان حفظ شود.`,
           tag: 'logic',
         },
         {
-          label: '🎉 مصالحه با جشن سلطنتی',
+          icon: 'party',
+          label: 'مصالحه با جشن سلطنتی',
           text: `قبول دارم نباید به مردم فشار بیاید؛ به‌شرطی اجرا کنیم که در کنارش یک جشن سلطنتی بگیریم تا روحیه شهر بالا برود.`,
           tag: 'logic',
         },
         {
-          label: '📊 دلیل اقتصادی',
+          icon: 'chart',
+          label: 'دلیل اقتصادی',
           text: `الان ${snap.gold} طلا داریم و برای ساخت حصار، سربازخانه و رونق بازار به درآمد پایدار نیاز داریم؛ در نتیجه این گام به سود آینده مردم است.`,
           tag: 'logic',
         },
         {
-          label: '🤝 پذیرش وتوی شاه',
-          text: 'درست می‌فرمایید، حق با شماست. از این پیشنهاد صرف نظر می‌کنم.',
+          icon: 'handshake',
+          label: 'پذیرش وتوی شاه',
+          text: 'درست می‌فرمایید، حق با شماست. از این پیشنهاد صرف‌نظر می‌کنم.',
           tag: 'king',
         },
       ];
     }
-    const list: { label: string; text: string; tag: 'player' | 'king' | 'logic' }[] = [
-      { label: '⚔️ اعزام ۳ کماندار', text: '۳ کماندار جدید آموزش بده تا از دروازه‌ها و شهر محافظت کنند.', tag: 'player' },
-      { label: '⚖️ افزایش مالیات (آزمون وتو)', text: 'مالیات مردم را زیاد کن تا خزانه سریع‌تر پر شود.', tag: 'king' },
-      { label: '🏰 حصارکشی دژ', text: '۱۰ بخش دیوار سنگی و برج دور قلعه مرکزی بساز.', tag: 'player' },
-      { label: '🎉 جشن سلطنتی', text: 'یک جشن بزرگ سلطنتی در میدان مرکزی برگزار کن تا مردم شاد شوند.', tag: 'king' },
-      { label: '🍞 کاهش جیره (آزمون وتو)', text: 'جیره غذایی مردم را کم کن تا در انبار صرفه‌جویی شود.', tag: 'king' },
-      { label: '🎺 رژه سپاه', text: 'دستور رژه سلطنتی سپاه در میدان مرکزی را بده.', tag: 'player' },
-      { label: '📜 گزارش قلمرو', text: 'گزارش کاملی از وضعیت قلمرو، خزانه و حال مردم بده.', tag: 'logic' },
+    const list: SuggestedPrompt[] = [
+      { icon: 'swords', label: 'اعزام ۳ کماندار', text: '۳ کماندار جدید آموزش بده تا از دروازه‌ها و شهر محافظت کنند.', tag: 'player' },
+      { icon: 'scale', label: 'افزایش مالیات (آزمون وتو)', text: 'مالیات مردم را زیاد کن تا خزانه سریع‌تر پر شود.', tag: 'king' },
+      { icon: 'castle', label: 'حصارکشی دژ', text: '۱۰ بخش دیوار سنگی و برج دور قلعه مرکزی بساز.', tag: 'player' },
+      { icon: 'party', label: 'جشن سلطنتی', text: 'یک جشن بزرگ سلطنتی در میدان مرکزی برگزار کن تا مردم شاد شوند.', tag: 'king' },
+      { icon: 'wheat', label: 'کاهش جیره (آزمون وتو)', text: 'جیره غذایی مردم را کم کن تا در انبار صرفه‌جویی شود.', tag: 'king' },
+      { icon: 'trumpet', label: 'رژه سپاه', text: 'دستور رژه سلطنتی سپاه در میدان مرکزی را بده.', tag: 'player' },
+      { icon: 'scroll', label: 'گزارش قلمرو', text: 'گزارش کاملی از وضعیت قلمرو، خزانه و حال مردم بده.', tag: 'logic' },
     ];
     return list.slice(0, 5);
   }
