@@ -63,6 +63,13 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
   }, []);
 
   useEffect(() => {
+    if (!menuOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setMenuOpen(false); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [menuOpen]);
+
+  useEffect(() => {
     if (!hostRef.current) return;
     const c = new Controller(hostRef.current, setUi);
     ctrlRef.current = c;
@@ -180,10 +187,11 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
             onClick={() => setMenuOpen((v) => !v)}
             title="تنظیمات و کنترل تماشا"
             aria-label="تنظیمات و کنترل تماشا"
-            className={`w-9 h-9 rounded-xl flex items-center justify-center backdrop-blur-md border transition cursor-pointer ${
+            aria-expanded={menuOpen}
+            className={`w-9 h-9 rounded-xl flex items-center justify-center backdrop-blur-md border shadow-md transition cursor-pointer ${
               menuOpen
-                ? 'bg-amber-500/25 border-amber-300/60 text-amber-100'
-                : 'bg-black/38 hover:bg-black/60 border-white/15 text-stone-200/85 hover:text-white'
+                ? 'bg-amber-500/32 border-amber-300/70 text-amber-50'
+                : 'bg-[#120c06]/68 hover:bg-[#120c06]/88 border-amber-200/22 text-amber-50/90 hover:text-white'
             }`}
           >
             <MoreHorizontal className="w-4 h-4" />
@@ -194,10 +202,10 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
             onClick={toggleFs}
             title={fs ? 'خروج از تمام‌صفحه' : 'تمام‌صفحه واقعی (حذف نوار مرورگر)'}
             aria-label={fs ? 'خروج از تمام‌صفحه' : 'تمام‌صفحه واقعی'}
-            className={`w-9 h-9 rounded-xl flex items-center justify-center backdrop-blur-md border transition cursor-pointer ${
+            className={`w-9 h-9 rounded-xl flex items-center justify-center backdrop-blur-md border shadow-md transition cursor-pointer ${
               fs
-                ? 'bg-amber-500/20 border-amber-300/45 text-amber-200'
-                : 'bg-black/38 hover:bg-black/60 border-white/15 text-stone-200/85 hover:text-white'
+                ? 'bg-amber-500/28 border-amber-300/60 text-amber-100'
+                : 'bg-[#120c06]/68 hover:bg-[#120c06]/88 border-amber-200/22 text-amber-50/90 hover:text-white'
             }`}
           >
             {fs ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
@@ -208,10 +216,11 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
             onClick={() => c?.toggleAutoOrbit()}
             title={ui.settings.autoOrbit ? 'چرخش سینمایی فعال (O)' : 'چرخش سینمایی خاموش (O)'}
             aria-label="چرخش سینمایی"
-            className={`w-9 h-9 rounded-xl flex items-center justify-center backdrop-blur-md border transition cursor-pointer ${
+            aria-pressed={ui.settings.autoOrbit}
+            className={`w-9 h-9 rounded-xl flex items-center justify-center backdrop-blur-md border shadow-md transition cursor-pointer ${
               ui.settings.autoOrbit
-                ? 'bg-amber-500/22 border-amber-300/50 text-amber-200'
-                : 'bg-black/38 hover:bg-black/60 border-white/15 text-stone-300/75 hover:text-white'
+                ? 'bg-amber-500/28 border-amber-300/60 text-amber-100'
+                : 'bg-[#120c06]/68 hover:bg-[#120c06]/88 border-amber-200/22 text-stone-200/85 hover:text-white'
             }`}
           >
             <Film className="w-4 h-4" />
@@ -237,7 +246,7 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
           >
             <div className="flex items-center justify-between pb-1.5 border-b border-white/10">
               <span className="font-bold text-amber-200">کنترل تماشا</span>
-              <span className="text-[10px] text-stone-400 font-mono" dir="ltr">
+              <span className="text-[10px] text-stone-300/90 font-mono tabular-nums" dir="ltr">
                 {ui.fps} FPS • #{ui.seed}
               </span>
             </div>
@@ -328,12 +337,13 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
 
             {/* Volume */}
             <div>
-              <div className="flex items-center justify-between text-[10.5px] text-stone-400 mb-1">
+              <div className="flex items-center justify-between text-[10.5px] text-stone-300/90 mb-1">
                 <span>صدا و محیط بیابان</span>
-                <span>{Math.round(ui.settings.volume * 100)}٪</span>
+                <span className="tabular-nums">{Math.round(ui.settings.volume * 100)}٪</span>
               </div>
               <input
                 type="range"
+                aria-label="میزان صدا و محیط بیابان"
                 min={0}
                 max={1}
                 step={0.05}
@@ -487,10 +497,12 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
       {ui?.phase === 'playing' && !ui.hideHud && !ui.chatOpen && ui.subtitle && (
         <div
           key={ui.subtitle.id}
+          role="status"
+          aria-live="polite"
           onClick={() => c?.setChatOpen(true)}
           className="fixed bottom-16 left-1/2 -translate-x-1/2 z-10 max-w-[90vw] sm:max-w-lg px-4 py-1.5 rounded-full
-            text-[11.5px] text-amber-50/95 text-center truncate cursor-pointer transition-opacity inline-flex items-center gap-1.5
-            bg-black/48 hover:bg-black/68 backdrop-blur-md border border-amber-300/25 shadow-lg"
+            text-[11.5px] text-amber-50 text-center truncate cursor-pointer transition-opacity inline-flex items-center gap-1.5
+            bg-[#120c06]/78 hover:bg-[#120c06]/92 backdrop-blur-md border border-amber-300/35 shadow-[0_6px_24px_rgba(0,0,0,0.55)]"
           style={{ marginBottom: 'env(safe-area-inset-bottom, 0px)' }}
         >
           <Crown className="w-3.5 h-3.5 text-amber-300 shrink-0" />
@@ -532,21 +544,21 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
           </button>
 
           {snap && (
-            <div className="hidden sm:flex items-center gap-2.5 px-3 py-2 rounded-2xl text-[11px] text-stone-200/90 bg-black/36 backdrop-blur-md border border-white/12 pointer-events-none">
+            <div className="hidden sm:flex items-center gap-2.5 px-3.5 py-2 rounded-2xl text-[11.5px] font-medium tabular-nums text-amber-50/95 bg-[#120c06]/74 backdrop-blur-md border border-amber-200/22 shadow-[0_6px_22px_rgba(0,0,0,0.48)] pointer-events-none">
               <span title="جمعیت" className="inline-flex items-center gap-1">
                 <Users className="w-3.5 h-3.5 text-sky-300" />
                 <span>{snap.pop}</span>
               </span>
-              <span className="text-white/20">|</span>
+              <span className="text-white/25">|</span>
               <span title="خزانه طلا" className="inline-flex items-center gap-1">
                 <Coins className="w-3.5 h-3.5 text-amber-400" />
                 <span>{snap.gold}</span>
               </span>
-              <span className="text-white/20">|</span>
+              <span className="text-white/25">|</span>
               <span
                 title="رضایت مردم"
                 className={`inline-flex items-center gap-1 ${
-                  snap.popularity >= 65 ? 'text-emerald-300/95' : snap.popularity >= 45 ? 'text-amber-200/95' : 'text-rose-300'
+                  snap.popularity >= 65 ? 'text-emerald-300' : snap.popularity >= 45 ? 'text-amber-200' : 'text-rose-300'
                 }`}
               >
                 <Smile className="w-3.5 h-3.5" />

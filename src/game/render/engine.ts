@@ -258,7 +258,9 @@ const _m = new THREE.Matrix4(), _tMat = new THREE.Matrix4(), _q = new THREE.Quat
 const _p = new THREE.Vector3(), _s = new THREE.Vector3(), _v = new THREE.Vector3();
 const _up = new THREE.Vector3(0, 1, 0), _xAxis = new THREE.Vector3(1, 0, 0);
 const _sph = new THREE.Sphere(), _euler = new THREE.Euler();
+const _rc = new THREE.Raycaster(), _ndc = new THREE.Vector2();
 const _c = new THREE.Color(), _tmp = new THREE.Color();
+const WATER_Y = -0.14;
 const _white = new THREE.Color(1, 1, 1), _ladderTint = new THREE.Color(0xffe08a);
 const KING_GOLD_COL = new THREE.Color(0xfbbf24);
 // Frozen sky/water palette constants — avoids per-frame THREE.Color allocations in lighting()
@@ -316,6 +318,7 @@ export class Engine {
   };
   uFlagTime = { value: 0 };
   uWaterTime = { value: 0 };
+  uWaterDay = { value: 1 };
   uBuildGrid = { value: 0 };
 
   sim!: Sim; lib: AssetLib; q: Quality;
@@ -323,7 +326,7 @@ export class Engine {
   tx = 0; tz = 0; az = 0.78; pit = 0.86; dist = 25;
   ttx = 0; ttz = 0; taz = 0.78; tdist = 25; tpit = 0.86;
   previewMode = false;
-  todMode: TodMode = 'day';
+  todMode: TodMode = 'auto';
   showFloats = true;
   showBubbles = true;
   bubbles: { unitId: number; x: number; z: number; speaker: string; text: string; isKing: boolean; t: number; max: number }[] = [];
@@ -755,25 +758,118 @@ export class Engine {
   buildWater(N: number) {
     const wc = this.lib.waterCol;
     const wn = this.lib.waterNrm;
-    wc.repeat.set(N / 5, N / 5);
-    wn.repeat.set(N / 4, N / 4);
+    wc.repeat.set(1, 1);
+    wn.repeat.set(1.25, 1.25);
     this.waterMat = new THREE.MeshStandardMaterial({
-      color: 0x2689b2,
+      color: 0x1c79a4,
       map: wc,
       normalMap: wn,
       normalScale: new THREE.Vector2(0.68, 0.68),
       transparent: true,
-      opacity: 0.87,
-      roughness: 0.11,
-      metalness: 0.26,
-      envMapIntensity: 1.35,
+      depthWrite: false,
+      opacity: 0.92,
+      roughness: 0.10,
+      metalness: 0.24,
+      envMapIntensity: 1.45,
     });
-    this.water = new THREE.Mesh(
-      new THREE.PlaneGeometry(N, N).rotateX(-Math.PI / 2).translate(N / 2, -0.14, N / 2),
-      this.waterMat,
-    );
+    this.waterMat.onBeforeCompile = (sh) => {
+      sh.uniforms.uWaterTime = this.uWaterTime;
+      sh.uniforms.uWaterDay = this.uWaterDay;
+      sh.vertexShader = `
+        attribute float aDepth;
+        varying float vWaterDepth;
+        varying vec3 vWaterWPos;
+      ` + sh.vertexShader.replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\nvWaterDepth = aDepth; vWaterWPos = position;',
+      );
+      sh.fragmentShader = `
+        uniform float uWaterTime;
+        uniform float uWaterDay;
+        varying float vWaterDepth;
+        varying vec3 vWaterWPos;
+      ` + sh.fragmentShader.replace(
+        '#include <map_fragment>',
+        `
+        #include <map_fragment>
+        {
+          float dep = max(0.0, vWaterDepth);
+          // Beer-Lambert absorption: crystal emerald-turquoise shallows fading to sapphire-teal center
+          float deepK = 1.0 - exp(-dep * 2.45);
+          vec3 shallowCol = mix(vec3(0.08, 0.22, 0.28), vec3(0.30, 0.78, 0.80), uWaterDay);
+          vec3 deepCol = mix(vec3(0.03, 0.08, 0.16), vec3(0.08, 0.36, 0.54), uWaterDay);
+          vec3 wTint = mix(shallowCol, deepCol, deepK);
+
+          // Procedural subtle sun-caustic shimmer in oasis shallows (zero extra texture samplers)
+          vec2 wp = vWaterWPos.xz;
+          float caust = sin(wp.x * 3.1 + uWaterTime * 1.4) * cos(wp.y * 2.9 - uWaterTime * 1.15);
+          wTint += vec3(0.06, 0.13, 0.12) * max(0.0, caust) * (1.0 - deepK) * uWaterDay;
+
+          // Grazing-angle dielectric Fresnel sky reflection lift
+          vec3 viewDirW = normalize(cameraPosition - vWaterWPos);
+          float fres = pow(max(0.0001, 1.0 - max(viewDirW.y, 0.0)), 3.2);
+          vec3 skyRefl = mix(vec3(0.09, 0.15, 0.28), vec3(0.68, 0.84, 0.94), uWaterDay);
+          wTint = mix(wTint, skyRefl, fres * 0.42);
+
+          // Animated lacy shoreline foam waves lapping wet desert sand
+          float fNoise = sin(wp.x * 2.6 + wp.y * 1.9 + uWaterTime * 0.9) * 0.5
+                       + sin(wp.x * 5.4 - wp.y * 4.3 - uWaterTime * 1.4) * 0.28;
+          float shoreZone = 1.0 - smoothstep(0.0, 0.32, dep);
+          float waveRing = smoothstep(0.45, 0.92, sin(dep * 28.0 - uWaterTime * 2.6 + fNoise * 2.2));
+          float contactFoam = 1.0 - smoothstep(0.0, 0.075, dep);
+          float foam = clamp((contactFoam * 0.72 + waveRing * shoreZone * 0.58) * (0.72 + 0.28 * fNoise), 0.0, 0.85);
+          vec3 foamCol = mix(vec3(0.32, 0.40, 0.54), vec3(0.95, 0.94, 0.89), uWaterDay);
+
+          diffuseColor.rgb = mix(diffuseColor.rgb * 0.32 + wTint * 0.88, foamCol, foam);
+          // Soft alpha feather eliminates razor polygon seams where water meets sand
+          float edgeFade = smoothstep(0.0, 0.12, vWaterDepth + 0.015);
+          float bodyAlpha = mix(0.64, 0.93, clamp(deepK * 0.75 + fres * 0.45, 0.0, 1.0));
+          diffuseColor.a = clamp(max(bodyAlpha, foam * 0.92) * edgeFade, 0.0, 0.96);
+        }
+        `,
+      );
+    };
+    this.waterMat.customProgramCacheKey = () => 'crusader_oasis_water_v3';
+    this.water = new THREE.Mesh(this.buildWaterGeo(N), this.waterMat);
     this.water.receiveShadow = true;
+    this.water.renderOrder = 1;
+    this.water.visible = (this.water.geometry.getAttribute('position')?.count ?? 0) > 0;
     this.scene.add(this.water);
+  }
+
+  /** Compact basin-only water mesh: skips all dry desert tiles (huge fill-rate savings) and stores exact vertex depth. */
+  private buildWaterGeo(N: number): THREE.BufferGeometry {
+    const m = this.sim.map, W = N + 1, cutoff = WATER_Y + 0.08;
+    const pos: number[] = [], nrm: number[] = [], uv: number[] = [], dep: number[] = [], idx: number[] = [];
+    const vMap = new Int32Array(W * W).fill(-1);
+    const emitVert = (vx: number, vz: number) => {
+      const vi = vz * W + vx;
+      const existing = vMap[vi];
+      if (existing >= 0) return existing;
+      const outIdx = pos.length / 3;
+      vMap[vi] = outIdx;
+      pos.push(vx, WATER_Y, vz);
+      nrm.push(0, 1, 0);
+      uv.push(vx * 0.2, vz * 0.2);
+      dep.push(WATER_Y - m.h[vi]);
+      return outIdx;
+    };
+    for (let z = 0; z < N; z++) {
+      for (let x = 0; x < N; x++) {
+        const i = z * W + x;
+        if (m.h[i] >= cutoff && m.h[i + 1] >= cutoff && m.h[i + W] >= cutoff && m.h[i + W + 1] >= cutoff) continue;
+        const a = emitVert(x, z), b = emitVert(x + 1, z), c = emitVert(x, z + 1), d = emitVert(x + 1, z + 1);
+        idx.push(a, c, b, b, c, d);
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    g.setAttribute('aDepth', new THREE.Float32BufferAttribute(dep, 1));
+    if (idx.length) g.setIndex(idx);
+    g.computeBoundingSphere();
+    return g;
   }
 
   buildTerrain() {
@@ -799,7 +895,7 @@ export class Engine {
     const nrm = this.lib.terrainNrm;
 
     mat.onBeforeCompile = (sh) => {
-      // 7 colour + 4 normal = 11 samplers (+ 1 shadowMap = 12, safely under WebGL2 minimum of 16)
+      // 7 colour + 4 normal = 11 samplers (+ 1 shadowMap + 1 PMREM env = 13, safely under WebGL2 minimum of 16)
       sh.uniforms.tSand = { value: tex[0] };
       sh.uniforms.tScrub = { value: tex[1] };
       sh.uniforms.tGrass = { value: tex[2] };
@@ -841,17 +937,35 @@ export class Engine {
           vec3 cSand = mix(texture2D(tSand, uv1).rgb, texture2D(tSand, uvR).rgb, 0.42);
           vec3 cScrub = mix(texture2D(tScrub, uv1).rgb, texture2D(tScrub, uvR).rgb, 0.35);
           vec3 cGrass = mix(texture2D(tGrass, uv1).rgb, texture2D(tGrass, uvR).rgb, 0.35);
-          vec3 cFert = mix(texture2D(tFert, uv1).rgb, texture2D(tFert, uvR).rgb, 0.3);
+          vec3 cFert = mix(texture2D(tFert, uv1).rgb, texture2D(tFert, uvR).rgb, 0.30);
           vec3 cRock = texture2D(tRock, uv1 * 0.95).rgb;
-          vec3 cCliff = texture2D(tCliff, uv1 * 0.78).rgb;
           vec3 cIron = texture2D(tIron, uv1 * 0.95).rgb;
 
-          vec3 col = cSand * vW0.x + cScrub * vW0.y + cGrass * vW0.z + cFert * vW0.w
-                   + cRock * vW1.x + cCliff * vW1.y + cIron * vW1.z;
+          vec3 wN0 = normalize(vWNrm);
+          float slope = 1.0 - clamp(wN0.y, 0.0, 1.0);
+          // Lightweight triplanar projection on steep cliffs eliminates UV stretching on desert mesas
+          vec3 cCliff = texture2D(tCliff, uv1 * 0.78).rgb;
+          if (slope > 0.20) {
+            vec3 an = abs(wN0);
+            float hSum = max(0.001, an.x + an.z);
+            vec3 cSide = (texture2D(tCliff, vWPos.zy * 0.34).rgb * an.x + texture2D(tCliff, vWPos.xy * 0.34).rgb * an.z) / hSum;
+            cCliff = mix(cCliff, cSide, smoothstep(0.20, 0.52, slope));
+          }
+
+          // Height/luminance-modulated organic splat blend avoids muddy linear vertex transitions
+          float bSand  = vW0.x * (0.28 + cSand.g * 0.72);
+          float bScrub = vW0.y * (0.26 + cScrub.g * 0.74);
+          float bGrass = vW0.z * (0.24 + cGrass.g * 0.86);
+          float bFert  = vW0.w * (0.24 + cFert.g * 0.88);
+          float bRock  = vW1.x * (0.22 + cRock.r * 0.95);
+          float bCliff = vW1.y * (0.22 + cCliff.r * 0.95);
+          float bIron  = vW1.z * (0.22 + (1.0 - cIron.b) * 0.90);
+          float bInv = 1.0 / max(0.0001, bSand + bScrub + bGrass + bFert + bRock + bCliff + bIron);
+          vec3 col = (cSand * bSand + cScrub * bScrub + cGrass * bGrass + cFert * bFert
+                    + cRock * bRock + cCliff * bCliff + cIron * bIron) * bInv;
 
           // Expose rocky stratification on steep natural slopes
-          float slope = 1.0 - clamp(normalize(vWNrm).y, 0.0, 1.0);
-          col = mix(col, cCliff * 0.96, smoothstep(0.16, 0.42, slope) * 0.72);
+          col = mix(col, cCliff * 0.96, smoothstep(0.16, 0.42, slope) * 0.76);
 
           // Caravan desert road sandy compacted track (stored in vW1.w)
           float road = clamp(vW1.w, 0.0, 1.0);
@@ -860,7 +974,7 @@ export class Engine {
 
           // Wet-sand shoreline ring around oasis water basins
           float wet = 1.0 - smoothstep(-0.22, 0.22, vWPos.y);
-          col *= mix(1.0, 0.62, wet);
+          col *= mix(1.0, 0.60, wet);
 
           // Macro desert brightness & warm dune color variation
           float macro = 0.86 + 0.28 * texture2D(tSand, uvMacro).g;
@@ -877,12 +991,24 @@ export class Engine {
           `,
         )
         .replace(
+          '#include <roughnessmap_fragment>',
+          `
+          #include <roughnessmap_fragment>
+          {
+            // Damp shoreline sand reflects sky/sunlight via PMREM IBL like a real oasis beach
+            float wetR = 1.0 - smoothstep(-0.18, 0.20, vWPos.y);
+            roughnessFactor = mix(roughnessFactor, 0.34, wetR * 0.85);
+          }
+          `,
+        )
+        .replace(
           '#include <normal_fragment_maps>',
           `
           #include <normal_fragment_maps>
           {
             vec2 nuv = vWPos.xz * 0.25;
-            vec3 nSand = texture2D(tSandN, nuv).xyz * 2.0 - 1.0;
+            vec2 nuvR = vec2(vWPos.x * 0.135 - vWPos.z * 0.095, vWPos.x * 0.095 + vWPos.z * 0.135);
+            vec3 nSand = mix(texture2D(tSandN, nuv).xyz, texture2D(tSandN, nuvR).xyz, 0.35) * 2.0 - 1.0;
             vec3 nGrass = texture2D(tGrassN, nuv).xyz * 2.0 - 1.0;
             vec3 nRock = texture2D(tRockN, nuv * 0.95).xyz * 2.0 - 1.0;
             vec3 nCliff = texture2D(tCliffN, nuv * 0.78).xyz * 2.0 - 1.0;
@@ -891,7 +1017,7 @@ export class Engine {
             float wR = vW1.x + vW1.z;
             float wC = vW1.y;
             vec3 tn = nSand * wS + nGrass * wG + nRock * wR + nCliff * wC;
-            float nStr = mix(0.68, 0.25, clamp(vW1.w, 0.0, 1.0));
+            float nStr = mix(0.70, 0.24, clamp(vW1.w, 0.0, 1.0));
             vec3 wN = normalize(vWNrm);
             vec3 wT = normalize(vec3(1.0, 0.0, 0.0) - wN * wN.x);
             vec3 wB = normalize(cross(wN, wT));
@@ -901,7 +1027,7 @@ export class Engine {
           `,
         );
     };
-    mat.customProgramCacheKey = () => 'crusader_terrain_pbr_v2';
+    mat.customProgramCacheKey = () => 'crusader_terrain_pbr_v3';
     this.terrain = new THREE.Mesh(g, mat);
     this.terrain.receiveShadow = true;
     this.terrain.frustumCulled = false;
@@ -1058,12 +1184,29 @@ export class Engine {
   clampTarget() {
     if (!this.sim) return;
     const N = this.sim.N;
-    this.ttx = Math.min(N, Math.max(0, this.ttx));
-    this.ttz = Math.min(N, Math.max(0, this.ttz));
+    const margin = Math.min(5.5, N * 0.075);
+    this.ttx = Math.min(N - margin, Math.max(margin, this.ttx));
+    this.ttz = Math.min(N - margin, Math.max(margin, this.ttz));
   }
   rotate(d: number) { this.taz += d; }
-  tilt(d: number) { this.tpit = Math.min(1.26, Math.max(0.42, this.tpit + d)); }
+  tilt(d: number) { this.tpit = Math.min(1.26, Math.max(0.38, this.tpit + d)); }
   zoom(f: number) { this.tdist = Math.min(92, Math.max(7.5, this.tdist * f)); }
+  /** Zoom smoothly while keeping the ground point under (clientX, clientY) anchored like a modern RTS camera. */
+  zoomAt(f: number, clientX: number, clientY: number) {
+    const prev = this.tdist;
+    const next = Math.min(92, Math.max(7.5, prev * f));
+    if (Math.abs(next - prev) < 1e-4) return;
+    const hit = this.groundAt(clientX, clientY);
+    this.tdist = next;
+    if (hit) {
+      const ratio = 1 - next / prev;
+      // Gentle bias when zooming in keeps cursor landmark framed without jarring jumps on steep hills
+      const pull = Math.max(-0.35, Math.min(0.45, ratio));
+      this.ttx += (hit.x - this.ttx) * pull;
+      this.ttz += (hit.z - this.ttz) * pull;
+      this.clampTarget();
+    }
+  }
   resize(w: number, h: number) {
     if (w < 2 || h < 2) return;
     this.w = w; this.h = h;
@@ -1080,12 +1223,13 @@ export class Engine {
   // ───────────────────────── picking ─────────────────────────
   ndc(cx: number, cy: number) {
     const r = this.canvas.getBoundingClientRect();
-    return new THREE.Vector2(((cx - r.left) / r.width) * 2 - 1, -((cy - r.top) / r.height) * 2 + 1);
+    if (r.width < 1 || r.height < 1) return _ndc.set(0, 0);
+    return _ndc.set(((cx - r.left) / r.width) * 2 - 1, -((cy - r.top) / r.height) * 2 + 1);
   }
   groundAt(cx: number, cy: number): { x: number; z: number } | null {
     if (!this.sim) return null;
-    const rc = new THREE.Raycaster(); rc.setFromCamera(this.ndc(cx, cy), this.camera);
-    const o = rc.ray.origin, d = rc.ray.direction, m = this.sim.map;
+    _rc.setFromCamera(this.ndc(cx, cy), this.camera);
+    const o = _rc.ray.origin, d = _rc.ray.direction, m = this.sim.map;
     let prev = 0;
     for (let t = 0; t < 440; t += 0.65) {
       const x = o.x + d.x * t, y = o.y + d.y * t, z = o.z + d.z * t;
@@ -1304,11 +1448,12 @@ export class Engine {
     this.pit += (this.tpit - this.pit) * k;
 
     const gy = sim.map.hAt(this.tx, this.tz), cp = Math.cos(this.pit), sp = Math.sin(this.pit);
-    this.camera.position.set(
-      this.tx + Math.sin(this.az) * cp * this.dist,
-      gy + sp * this.dist,
-      this.tz + Math.cos(this.az) * cp * this.dist,
-    );
+    const camX = this.tx + Math.sin(this.az) * cp * this.dist;
+    const camZ = this.tz + Math.cos(this.az) * cp * this.dist;
+    // Terrain collision clearance prevents low-pitch camera clipping inside steep desert hills
+    const camGround = sim.map.inb(Math.floor(camX), Math.floor(camZ)) ? sim.map.hAt(camX, camZ) : 0;
+    const camY = Math.max(gy + sp * this.dist, camGround + 2.4);
+    this.camera.position.set(camX, camY, camZ);
     this.camera.lookAt(this.tx, gy + 0.3, this.tz);
     this.camera.updateMatrixWorld();
     this.skyMesh.position.copy(this.camera.position);
@@ -1318,7 +1463,16 @@ export class Engine {
 
     this.lighting(gy);
 
-    if (sim.mV !== this.seenM) { this.seenM = sim.mV; this.updateTerrain(); this.seenT = -1; }
+    if (sim.mV !== this.seenM) {
+      this.seenM = sim.mV;
+      this.updateTerrain();
+      if (this.water) {
+        this.water.geometry.dispose();
+        this.water.geometry = this.buildWaterGeo(sim.N);
+        this.water.visible = (this.water.geometry.getAttribute('position')?.count ?? 0) > 0;
+      }
+      this.seenT = -1;
+    }
     this.itemT -= dt;
     // Fast refresh (~0.16s) when windmills/fires animate; slower (~0.85s) otherwise for stockpile/granary piles
     if (sim.bV !== this.seenB || this.itemT <= 0) {
@@ -1415,9 +1569,10 @@ export class Engine {
     fg.near = 62 + this.dist * 0.7;
     fg.far = 195 + this.dist * 2.1;
 
-    // Tint water deeper at night / warm turquoise in day
+    // Tint water deeper at night / warm turquoise in day + feed day factor to oasis water shader
+    this.uWaterDay.value = Math.min(1, day + duskK * 0.35);
     if (this.waterMat) {
-      this.waterMat.color.setHex(0x2689b2).lerp(WATER_NIGHT, 1 - day);
+      this.waterMat.color.setHex(0x1c79a4).lerp(WATER_NIGHT, 1 - day);
     }
   }
 

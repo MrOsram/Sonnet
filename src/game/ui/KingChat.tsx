@@ -622,6 +622,7 @@ export const KingChat: React.FC<Props> = ({
               <textarea
                 ref={inputRef}
                 rows={1}
+                aria-label="متن پیام یا فرمان به پادشاه"
                 enterKeyHint="send"
                 value={draft}
                 disabled={ui.kingTyping}
