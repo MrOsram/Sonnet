@@ -83,6 +83,7 @@ export interface UIState {
   apiMode: ApiMode;
   activeModel: string;
   lastApiError: string;
+  brainTokenReport: string;
   kingTyping: boolean;
   sessionDecrees: number;
   suggestedPrompts: SuggestedPrompt[];
@@ -1063,15 +1064,18 @@ export class Controller {
         this.applyTodMode(this.settings.todMode);
       }
 
-      // Autonomous AI King & Citizen chatter pulse (~28s cadence -> respects 30 req/min with huge margin!)
+      // Autonomous AI King & Citizen chatter pulse (~42s cadence; skipped entirely while the tab is hidden)
       this.pulseT -= dt;
       this.proactiveT -= dt;
       if (this.pulseT <= 0) {
-        this.pulseT = 26 + Math.random() * 10;
-        const quietLong = performance.now() - this.lastChatReal > 70_000;
-        const wantsProactive = this.proactiveT <= 0 && quietLong;
-        if (wantsProactive) this.proactiveT = 115 + Math.random() * 35;
-        void this.triggerAutonomousPulse(wantsProactive);
+        const hidden = typeof document !== 'undefined' && document.hidden;
+        this.pulseT = hidden ? 20 : 34 + Math.random() * 16;
+        if (!hidden) {
+          const quietLong = performance.now() - this.lastChatReal > 70_000;
+          const wantsProactive = this.proactiveT <= 0 && quietLong;
+          if (wantsProactive) this.proactiveT = 115 + Math.random() * 35;
+          void this.triggerAutonomousPulse(wantsProactive);
+        }
       }
 
       // Silent background autosave every 90s
@@ -1140,6 +1144,7 @@ export class Controller {
       apiMode: this.brain.apiMode,
       activeModel: this.brain.activeModel,
       lastApiError: this.brain.lastError,
+      brainTokenReport: this.brain.tokenReport(),
       kingTyping: this.kingTyping,
       sessionDecrees: this.sessionDecrees,
       suggestedPrompts: snap ? this.brain.getSuggestedPrompts(snap) : [],

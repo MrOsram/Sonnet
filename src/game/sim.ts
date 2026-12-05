@@ -741,7 +741,9 @@ export class Sim {
   updateBuilding(b: Building, dt: number) {
     const def = BUILDINGS[b.type], t = this.teams[b.team];
     if (b.prog < 1) {
-      const rate = (b.builders > 0 ? b.builders * 1.1 : 0.12) / def.buildTime;
+      // Construction pace: crews raise buildings steadily (~25% slower than before);
+      // a finished skirmish scene shouldn't complete in seconds.
+      const rate = (b.builders > 0 ? b.builders * 0.8 : 0.09) / def.buildTime;
       b.prog = Math.min(1, b.prog + rate * dt);
       b.hp = Math.max(b.hp, def.hp * b.prog);
       if (b.prog >= 1) {
@@ -1654,7 +1656,9 @@ export class Sim {
       const kb = this.keepOf(t.id);
       if (kb) {
         if (s.peasants < s.housing && t.popularity >= 30 && !hungry && s.foodTotal > s.peasants * 0.55) {
-          t.immAcc += Math.max(0.035, (t.popularity - 22) / 88);
+          // Deliberate, unhurried immigration: ~1 new citizen every 6-12s at high popularity
+          // (was a flood every ~1.5s — the realm used to fill all housing in minutes).
+          t.immAcc += Math.max(0.01, (t.popularity - 22) / 480);
           if (t.immAcc >= 1) { t.immAcc = 0; const p = this.doorPos(kb); this.spawnUnit('peasant', t.id, p.x, p.z); }
         }
         if (t.popularity < 20 && s.peasants > 2) {

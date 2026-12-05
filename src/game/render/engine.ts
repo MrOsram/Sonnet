@@ -6,6 +6,7 @@ import type { TodMode } from '../save';
 import type { Building, Sim, SimEvent, Unit } from '../sim';
 import { AssetLib, injectAnim, injectFlagWave } from './assets';
 import type { ModelEntry } from './assets';
+import { FACE_VISIBLE_BODIES, HAIR_COLORS, traitsForUnit } from './characters';
 
 /** Rich curated medieval Persian/desert citizen tunic palette (applied ONLY to cloth via aMat.x mask). */
 const CITIZEN_TUNICS = [
@@ -307,7 +308,7 @@ const _p = new THREE.Vector3(), _s = new THREE.Vector3(), _v = new THREE.Vector3
 const _up = new THREE.Vector3(0, 1, 0), _xAxis = new THREE.Vector3(1, 0, 0);
 const _sph = new THREE.Sphere(), _euler = new THREE.Euler();
 const _rc = new THREE.Raycaster(), _ndc = new THREE.Vector2();
-const _c = new THREE.Color(), _tmp = new THREE.Color();
+const _c = new THREE.Color(), _tmp = new THREE.Color(), _tmp2 = new THREE.Color();
 const WATER_Y = -0.14;
 const _white = new THREE.Color(1, 1, 1), _ladderTint = new THREE.Color(0xffe08a);
 const KING_GOLD_COL = new THREE.Color(0xfbbf24);
@@ -400,6 +401,12 @@ export class Engine {
   hatStrawMesh!: THREE.InstancedMesh;
   hatCapMesh!: THREE.InstancedMesh;
   hatTurbanMesh!: THREE.InstancedMesh;
+  beardMesh!: THREE.InstancedMesh;
+  hairLongMesh!: THREE.InstancedMesh;
+  hairBunMesh!: THREE.InstancedMesh;
+  plumeMesh!: THREE.InstancedMesh;
+  pouchMesh!: THREE.InstancedMesh;
+  scarfMesh!: THREE.InstancedMesh;
   workToolMesh!: THREE.InstancedMesh;
   teamDots!: THREE.InstancedMesh;
   rings!: THREE.InstancedMesh;
@@ -820,6 +827,36 @@ export class Engine {
     const tTop = new THREE.SphereGeometry(0.068, 7, 5); tTop.scale(1.0, 0.65, 1.0); tTop.translate(0, 0.036, 0);
     this.hatTurbanMesh = mkProp(mkMerged([tWrap, tTop]), 320, propMat());
 
+    // CharacterStudio-style trait accessories (characters.ts): 3D beard, hair styles,
+    // soldier helmet plume, belt pouch & neck scarf — one InstancedMesh each, tinted per person.
+    // Beard/pouch/scarf: body-local units anchored at the chin/waist/neck, scaled by the body scale.
+    const bdJaw = new THREE.SphereGeometry(0.024, 7, 5); bdJaw.scale(1.05, 0.85, 0.95); bdJaw.translate(0, 0.002, 0.004);
+    const bdChin = new THREE.ConeGeometry(0.020, 0.036, 7); bdChin.rotateX(Math.PI); bdChin.scale(1.1, 1, 0.8); bdChin.translate(0, -0.016, 0.010);
+    const bdMust = new THREE.BoxGeometry(0.027, 0.006, 0.009); bdMust.translate(0, 0.009, 0.021);
+    this.beardMesh = mkProp(mkMerged([bdJaw, bdChin, bdMust]), 240, propMat());
+
+    // Hair styles & plume: hat-local units anchored at the head center, scaled like the job hats.
+    const hlCap = new THREE.SphereGeometry(0.070, 7, 5); hlCap.scale(1.06, 0.66, 1.06); hlCap.translate(0, 0.030, -0.006);
+    const hlBack = new THREE.BoxGeometry(0.128, 0.20, 0.045); hlBack.rotateX(0.08); hlBack.translate(0, -0.075, -0.068);
+    this.hairLongMesh = mkProp(mkMerged([hlCap, hlBack]), 220, propMat());
+
+    const hbBun = new THREE.SphereGeometry(0.034, 7, 6); hbBun.scale(1, 0.9, 1); hbBun.translate(0, 0.062, -0.010);
+    const hbBand = new THREE.TorusGeometry(0.028, 0.011, 5, 9).rotateX(Math.PI / 2); hbBand.translate(0, 0.043, -0.008);
+    this.hairBunMesh = mkProp(mkMerged([hbBun, hbBand]), 200, propMat());
+
+    const plCrest = new THREE.ConeGeometry(0.036, 0.115, 6); plCrest.scale(0.38, 1, 1.7); plCrest.rotateX(-0.55); plCrest.translate(0, 0.112, -0.008);
+    const plBase = new THREE.BoxGeometry(0.030, 0.022, 0.105); plBase.translate(0, 0.057, -0.004);
+    this.plumeMesh = mkProp(mkMerged([plCrest, plBase]), 280, propMat());
+
+    const poBody = new THREE.SphereGeometry(0.021, 7, 6); poBody.scale(1.15, 0.95, 0.78);
+    const poFlap = new THREE.BoxGeometry(0.040, 0.015, 0.032); poFlap.translate(0, 0.015, 0.001);
+    const poStrap = new THREE.TorusGeometry(0.020, 0.004, 5, 9).rotateX(Math.PI / 2); poStrap.translate(0, 0.019, 0);
+    this.pouchMesh = mkProp(mkMerged([poBody, poFlap, poStrap]), 280, propMat());
+
+    const scRing = new THREE.TorusGeometry(0.031, 0.012, 6, 11).rotateX(Math.PI / 2);
+    const scTail = new THREE.BoxGeometry(0.019, 0.038, 0.007); scTail.rotateZ(0.18); scTail.translate(0.014, -0.020, 0.027);
+    this.scarfMesh = mkProp(mkMerged([scRing, scTail]), 280, propMat());
+
     // Swinging iron work tool (axe/hammer/pick) held by active builders, woodcutters, miners & smiths
     const tShaft = colorGeo(new THREE.CylinderGeometry(0.014, 0.015, 0.42, 5), 0x8b5d34); tShaft.translate(0, 0.16, 0);
     const tHead = colorGeo(new THREE.BoxGeometry(0.038, 0.062, 0.165), 0xb8c4d4); tHead.translate(0, 0.35, 0.02);
@@ -830,6 +867,7 @@ export class Engine {
       this.unitShadows, this.teamDots, this.rings, this.selBox,
       this.cargoLogMesh, this.cargoSackMesh, this.cargoCrateMesh, this.cargoBucketMesh,
       this.hatStrawMesh, this.hatCapMesh, this.hatTurbanMesh, this.workToolMesh,
+      this.beardMesh, this.hairLongMesh, this.hairBunMesh, this.plumeMesh, this.pouchMesh, this.scarfMesh,
     );
   }
 
@@ -1947,6 +1985,7 @@ export class Engine {
     let horses = 0, warhorses = 0, dots = 0, shadows = 0;
     let cLogs = 0, cSacks = 0, cCrates = 0, cBuckets = 0;
     let hStraw = 0, hCap = 0, hTurban = 0, wTools = 0;
+    let aBeards = 0, aHairLong = 0, aHairBun = 0, aPlumes = 0, aPouches = 0, aScarves = 0;
     for (const m of this.unitMeshes.values()) m.count = 0;
     const maxD2 = (this.q.maxDist + this.dist) ** 2, sph = _sph;
     const cam = this.camera.position;
@@ -1966,6 +2005,9 @@ export class Engine {
       const amp = u.mv > 0 ? u.mv : 0;
       const homeType = def.body === 'peasant' && u.home ? sim.B.get(u.home)?.type : undefined;
 
+      // CharacterStudio-style appearance manifest (deterministic per unit id — see characters.ts)
+      const traits = traitsForUnit(u.id, def.body, u.type);
+
       // Cloth-only instance color (skin, hair, leather, wood, steel & gold stay pure via aMat.x mask!)
       if (isKing) {
         _c.set(0xffffff);
@@ -1973,9 +2015,13 @@ export class Engine {
         if (u.mode === 'extinguish') _c.set(0x4c96b2);
         else if (u.mode === 'build') _c.set(0xc97b50);
         else if (homeType && JOB_TUNIC[homeType] !== undefined) _c.set(JOB_TUNIC[homeType]);
-        else _c.set(CITIZEN_TUNICS[Math.abs(u.id * 3) % CITIZEN_TUNICS.length]);
+        else _c.set(CITIZEN_TUNICS[traits.tunicIndex]);
+        // Personal variation: blend toward this citizen's own palette tunic so
+        // coworkers share a job hue but never look like identical clones.
+        _tmp2.set(CITIZEN_TUNICS[traits.tunicIndex]);
+        _c.lerp(_tmp2, (u.mode === 'extinguish' || u.mode === 'build') ? 0.1 : 0.22);
       } else {
-        _c.set(0xffffff).lerp(tCol, def.role === 'civil' ? 0.14 : 0.32);
+        _c.set(0xffffff).lerp(tCol, (def.role === 'civil' ? 0.14 : 0.3) + traits.tunicRoll * 0.1);
       }
 
       const ti = Math.floor(u.z) * sim.N + Math.floor(u.x);
@@ -2024,23 +2070,22 @@ export class Engine {
       const body = this.unitMeshes.has(def.body) ? def.body : 'peasant';
       const mesh = this.unitMeshes.get(body)!, n = counts.get(body) || 0;
       if (n >= (this.unitCap.get(body) || 0)) continue;
-      // Subtle organic human height & build variation so townsfolk feel like real individuals
-      const seedHash = ((Math.imul(u.id, 2654435761) >>> 0) % 1000) / 1000;
-      const hVar = isKing ? 1.0 : 0.94 + ((Math.abs(u.id * 7) % 7) * 0.020);
-      const sc = isKing ? 2.62 : def.horse ? 1.88 : 2.20 * hVar;
+      // Organic height AND build variation (trait manifest) so nobody is a clone
+      const seedHash = traits.seed;
+      const hVar = isKing || def.horse ? 1.0 : traits.heightVar;
+      const sc = isKing ? 2.62 : def.horse ? 1.88 : 2.20 * hVar; // vertical scale
+      const scXZ = def.horse ? sc : sc * traits.widthVar; // broad shoulders / slim builds (King: majestic)
       const yy = y + onWall + (def.horse ? 0.32 * 1.88 : 0);
       _p.set(u.x, yy, u.z);
       _q.setFromAxisAngle(_up, u.face);
-      _m.compose(_p, _q, _s.set(sc, sc, sc));
+      _m.compose(_p, _q, _s.set(scXZ, sc, scXZ));
       mesh.setMatrixAt(n, _m);
       mesh.setColorAt(n, _c);
       const ph = u.phase % 1;
       (mesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).setXYZW(n, ph, u.st, amp, fall);
-      // Per-person warm desert skin shift, hair shade (incl. elder silver-gray), combat hit-flash & seed
-      const skinShift = isKing ? 0.05 : (((u.id * 17) % 11) / 10 - 0.5) * 1.6;
-      const hairTone = isKing ? 0.08 : ((u.id * 29) % 100) / 100;
+      // Trait palette indices: skin tone / hair color / hit-flash / seed (shader palettes)
       const hitFlash = u.hitT > 0 ? Math.min(1, u.hitT / 0.22) : 0;
-      (mesh.geometry.getAttribute('aStyle') as THREE.InstancedBufferAttribute).setXYZW(n, skinShift, hairTone, hitFlash, seedHash);
+      (mesh.geometry.getAttribute('aStyle') as THREE.InstancedBufferAttribute).setXYZW(n, traits.skinTone, traits.hairColor, hitFlash, seedHash);
       counts.set(body, n + 1);
 
       // ── Alive peasant 3D props: carried cargo bundles, job headgear & swinging work tools ──
@@ -2111,13 +2156,61 @@ export class Engine {
         } else if (
           u.mode === 'build' || u.mode === 'extinguish' ||
           homeType === 'market' || homeType === 'well' || homeType === 'inn' || homeType === 'brewery' ||
-          (!homeType && (u.id % 5 === 0 || u.id % 5 === 2))
+          (!homeType && traits.hairStyle === 'turban')
         ) {
           if (hTurban < 320) {
             this.hatTurbanMesh.setMatrixAt(hTurban, _m);
             const tHex = u.mode === 'extinguish' ? 0xbae6fd : homeType === 'market' ? 0xf5cf76 : TURBAN_COLORS[Math.abs(u.id * 5) % TURBAN_COLORS.length];
             this.hatTurbanMesh.setColorAt(hTurban++, _tmp.set(tHex));
           }
+        } else if (traits.hairStyle === 'topknot') {
+          // Hair-style trait: topknot bun over the painted cap hair (hat-local, scaled like hats)
+          if (aHairBun < 200) {
+            this.hairBunMesh.setMatrixAt(aHairBun, _m);
+            this.hairBunMesh.setColorAt(aHairBun++, _tmp.set(HAIR_COLORS[traits.hairColor]));
+          }
+        } else if (traits.hairStyle === 'long') {
+          // Hair-style trait: long back hair panel (hat-local, scaled like hats)
+          if (aHairLong < 220) {
+            this.hairLongMesh.setMatrixAt(aHairLong, _m);
+            this.hairLongMesh.setColorAt(aHairLong++, _tmp.set(HAIR_COLORS[traits.hairColor]));
+          }
+        }
+        // ('cap' = painted hair only, 'bald' = bare crown — both intentionally empty here)
+
+        // 2b) Trait accessories: 3D beard, belt pouch & neck scarf
+        if ((traits.facialHair === 'beard' || traits.facialHair === 'full') && aBeards < 240) {
+          const chinDy = 0.183;
+          const cFwd = Math.sin(lean) * chinDy * sc + 0.008 * scXZ;
+          _p.set(u.x + sf * cFwd, yy + (0.275 + Math.cos(lean) * chinDy) * sc + walkBob + breathBob, u.z + cf * cFwd);
+          _q.setFromAxisAngle(_up, u.face);
+          if (Math.abs(lean) > 0.01) { _q2.setFromAxisAngle(_xAxis, lean); _q.multiply(_q2); }
+          const bs = traits.facialHair === 'full' ? 1.12 : 1.0;
+          _m.compose(_p, _q, _s.set(scXZ * bs, sc * bs, scXZ * bs));
+          this.beardMesh.setMatrixAt(aBeards, _m);
+          this.beardMesh.setColorAt(aBeards++, _tmp.set(HAIR_COLORS[traits.hairColor]));
+        }
+        if (traits.pouch && aPouches < 280) {
+          const rx = -cf, rz = sf; // world right of the citizen
+          _p.set(
+            u.x + sf * 0.036 * scXZ + rx * 0.052 * scXZ,
+            yy + 0.288 * sc + walkBob,
+            u.z + cf * 0.036 * scXZ + rz * 0.052 * scXZ,
+          );
+          _q.setFromAxisAngle(_up, u.face);
+          _m.compose(_p, _q, _s.set(scXZ, sc, scXZ));
+          this.pouchMesh.setMatrixAt(aPouches, _m);
+          this.pouchMesh.setColorAt(aPouches++, _tmp.set(traits.pouchColor));
+        }
+        if (traits.scarf && aScarves < 280) {
+          const nDy = 0.162;
+          const sFwd = Math.sin(lean) * nDy * sc;
+          _p.set(u.x + sf * sFwd, yy + (0.275 + Math.cos(lean) * nDy) * sc + walkBob + breathBob, u.z + cf * sFwd);
+          _q.setFromAxisAngle(_up, u.face);
+          if (Math.abs(lean) > 0.01) { _q2.setFromAxisAngle(_xAxis, lean); _q.multiply(_q2); }
+          _m.compose(_p, _q, _s.set(scXZ, sc, scXZ));
+          this.scarfMesh.setMatrixAt(aScarves, _m);
+          this.scarfMesh.setColorAt(aScarves++, _tmp.set(traits.scarfColor));
         }
 
         // 3) Swinging iron work tool (axe / hammer / pick) for active builders, choppers, miners & smiths
@@ -2141,6 +2234,60 @@ export class Engine {
         }
       }
 
+      // ── Soldier/engineer trait accessories: helmet plume, beard, pouch & scarf ──
+      if (u.mode !== 'dead' && !isKing && !def.horse && def.body !== 'peasant') {
+        const tau = 6.2831853;
+        const sw = Math.sin(ph * tau);
+        const sf = Math.sin(u.face), cf = Math.cos(u.face);
+        const walkBob = (u.st === 1 || u.st === 4) ? Math.abs(sw) * 0.015 * Math.min(1.3, amp) * sc : 0;
+        const breathBob = u.st === 0 ? sw * 0.0045 * sc : 0;
+        const lean = u.st === 1 ? 0.065 + 0.065 * Math.min(1.45, amp) : u.st === 6 ? 0.05 : 0;
+
+        if (traits.plume && aPlumes < 280) {
+          // Helmet plume, hat-local anchor at the head center (same lean compensation as job hats)
+          const headDy = 0.232;
+          const pFwd = Math.sin(lean) * headDy * sc;
+          const phY = yy + (0.275 + Math.cos(lean) * headDy) * sc + walkBob + breathBob;
+          _p.set(u.x + sf * pFwd, phY, u.z + cf * pFwd);
+          _q.setFromAxisAngle(_up, u.face);
+          if (Math.abs(lean) > 0.01) { _q2.setFromAxisAngle(_xAxis, lean); _q.multiply(_q2); }
+          const hs = hVar * 1.02;
+          _m.compose(_p, _q, _s.set(hs, hs, hs));
+          this.plumeMesh.setMatrixAt(aPlumes, _m);
+          _tmp2.set(u.type === 'knight' ? 0xf2c652 : TEAM_COLORS[u.team]).lerp(_white, u.type === 'knight' ? 0.1 : 0.22);
+          this.plumeMesh.setColorAt(aPlumes++, _tmp2);
+        }
+        if ((traits.facialHair === 'beard' || traits.facialHair === 'full') && FACE_VISIBLE_BODIES.has(def.body) && aBeards < 240) {
+          const chinDy = 0.183;
+          const cFwd = Math.sin(lean) * chinDy * sc + 0.008 * scXZ;
+          _p.set(u.x + sf * cFwd, yy + (0.275 + Math.cos(lean) * chinDy) * sc + walkBob + breathBob, u.z + cf * cFwd);
+          _q.setFromAxisAngle(_up, u.face);
+          if (Math.abs(lean) > 0.01) { _q2.setFromAxisAngle(_xAxis, lean); _q.multiply(_q2); }
+          const bs = traits.facialHair === 'full' ? 1.12 : 1.0;
+          _m.compose(_p, _q, _s.set(scXZ * bs, sc * bs, scXZ * bs));
+          this.beardMesh.setMatrixAt(aBeards, _m);
+          this.beardMesh.setColorAt(aBeards++, _tmp.set(HAIR_COLORS[traits.hairColor]));
+        }
+        if (traits.pouch && aPouches < 280) {
+          const rx = -cf, rz = sf;
+          _p.set(u.x + sf * 0.036 * scXZ + rx * 0.052 * scXZ, yy + 0.288 * sc + walkBob, u.z + cf * 0.036 * scXZ + rz * 0.052 * scXZ);
+          _q.setFromAxisAngle(_up, u.face);
+          _m.compose(_p, _q, _s.set(scXZ, sc, scXZ));
+          this.pouchMesh.setMatrixAt(aPouches, _m);
+          this.pouchMesh.setColorAt(aPouches++, _tmp.set(traits.pouchColor));
+        }
+        if (traits.scarf && aScarves < 280) {
+          const nDy = 0.162;
+          const sFwd = Math.sin(lean) * nDy * sc;
+          _p.set(u.x + sf * sFwd, yy + (0.275 + Math.cos(lean) * nDy) * sc + walkBob + breathBob, u.z + cf * sFwd);
+          _q.setFromAxisAngle(_up, u.face);
+          if (Math.abs(lean) > 0.01) { _q2.setFromAxisAngle(_xAxis, lean); _q.multiply(_q2); }
+          _m.compose(_p, _q, _s.set(scXZ, sc, scXZ));
+          this.scarfMesh.setMatrixAt(aScarves, _m);
+          this.scarfMesh.setColorAt(aScarves++, _tmp.set(traits.scarfColor));
+        }
+      }
+
       if (def.horse) {
         _p.set(u.x, y, u.z);
         _q.setFromAxisAngle(_up, u.face);
@@ -2150,13 +2297,13 @@ export class Engine {
           this.warhorseMesh.setMatrixAt(warhorses, _m);
           this.warhorseMesh.setColorAt(warhorses, hc);
           (this.warhorseMesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).setXYZW(warhorses, ph, 5, amp, fall);
-          (this.warhorseMesh.geometry.getAttribute('aStyle') as THREE.InstancedBufferAttribute).setXYZW(warhorses, 0, 0.15, hitFlash * 0.6, seedHash);
+          (this.warhorseMesh.geometry.getAttribute('aStyle') as THREE.InstancedBufferAttribute).setXYZW(warhorses, traits.coat, traits.mane, hitFlash * 0.6, seedHash);
           warhorses++;
         } else if (horses < 180) {
           this.horseMesh.setMatrixAt(horses, _m);
           this.horseMesh.setColorAt(horses, hc);
           (this.horseMesh.geometry.getAttribute('aAnim') as THREE.InstancedBufferAttribute).setXYZW(horses, ph, 5, amp, fall);
-          (this.horseMesh.geometry.getAttribute('aStyle') as THREE.InstancedBufferAttribute).setXYZW(horses, 0, 0.35, hitFlash * 0.6, seedHash);
+          (this.horseMesh.geometry.getAttribute('aStyle') as THREE.InstancedBufferAttribute).setXYZW(horses, traits.coat, traits.mane, hitFlash * 0.6, seedHash);
           horses++;
         }
       }
@@ -2186,6 +2333,8 @@ export class Engine {
       [this.cargoCrateMesh, cCrates], [this.cargoBucketMesh, cBuckets],
       [this.hatStrawMesh, hStraw], [this.hatCapMesh, hCap],
       [this.hatTurbanMesh, hTurban], [this.workToolMesh, wTools],
+      [this.beardMesh, aBeards], [this.hairLongMesh, aHairLong], [this.hairBunMesh, aHairBun],
+      [this.plumeMesh, aPlumes], [this.pouchMesh, aPouches], [this.scarfMesh, aScarves],
     ] as const) {
       im.count = cnt;
       im.instanceMatrix.needsUpdate = true;
@@ -2652,6 +2801,7 @@ export class Engine {
       this.firePots, this.unitShadows, this.teamDots, this.rings, this.selBox, this.birdMesh,
       this.cargoLogMesh, this.cargoSackMesh, this.cargoCrateMesh, this.cargoBucketMesh,
       this.hatStrawMesh, this.hatCapMesh, this.hatTurbanMesh, this.workToolMesh,
+      this.beardMesh, this.hairLongMesh, this.hairBunMesh, this.plumeMesh, this.pouchMesh, this.scarfMesh,
       this.lanternMesh,
     ]) {
       if (o) { this.scene.remove(o); disposeMesh(o); }

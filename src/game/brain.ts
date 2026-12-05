@@ -105,6 +105,7 @@ export interface BrainSerialized {
   vetoedCount: number;
   overturnedCount: number;
   unread: number;
+  tokenStats?: BrainTokenStats;
 }
 
 const VALID_BUILDINGS = Object.keys(BUILDINGS).filter((k) => k !== 'keep');
@@ -119,120 +120,117 @@ const CITIZEN_NAMES = {
 };
 const pick = <T,>(arr: T[]) => arr[Math.floor(Math.random() * arr.length)];
 
-function formatSnapshotForPrompt(s: KingdomSnapshot): string {
+/**
+ * Script-aware token estimate: Latin/ASCII ≈ 4.1 chars/token, Persian/CJK ≈ 1.55 chars/token.
+ * (Persian uses ~1 token per 1–2 chars in GPT-class BPE; English ~1 per 4.)
+ */
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  let ascii = 0, wide = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) < 128) ascii++;
+    else wide++;
+  }
+  return Math.max(1, Math.ceil(ascii / 4.1 + wide / 1.55));
+}
+
+/**
+ * Material-change fingerprint of the kingdom. Two ticks whose state differs only
+ * cosmetically hash identically, so the King Brain never burns API tokens to
+ * re-describe the same world. Buckets are deliberately coarse.
+ */
+export function snapshotFingerprint(s: KingdomSnapshot): string {
+  return [
+    Math.round(s.gold / 25),
+    Math.round(s.food / 15),
+    Math.floor(s.pop / 4),
+    s.army >> 1,
+    s.buildingsTotal,
+    s.wallsBuilt >> 1,
+    s.taxLevel,
+    s.rationLevel,
+    s.popularity >> 3,
+    s.territory,
+  ].join('|');
+}
+
+export function formatSnapshotForPrompt(s: KingdomSnapshot): string {
   const notable = [
-    ['woodcutter', 'چوب‌بری'], ['quarry', 'معدن سنگ'], ['ironmine', 'معدن آهن'],
-    ['farm', 'مزرعه'], ['orchard', 'باغ سیب'], ['mill', 'آسیاب'], ['bakery', 'نانوایی'],
-    ['market', 'بازار'], ['hovel', 'خانه'], ['well', 'چاه'], ['barracks', 'سربازخانه'],
-    ['stables', 'اصطبل'], ['mercenary', 'اردوگاه مزدور'], ['inn', 'میخانه'],
-    ['chapel', 'نمازخانه'], ['church', 'کلیسا'], ['cathedral', 'کلیسای جامع'],
-    ['garden', 'باغ'], ['statue', 'مجسمه'], ['pharmacy', 'داروخانه'],
+    ['woodcutter', 'wcut'], ['quarry', 'quarry'], ['ironmine', 'iron'], ['farm', 'farm'],
+    ['orchard', 'orch'], ['mill', 'mill'], ['bakery', 'bake'], ['market', 'market'],
+    ['hovel', 'hovel'], ['well', 'well'], ['barracks', 'barr'], ['stables', 'stable'],
+    ['mercenary', 'merc'], ['inn', 'inn'], ['chapel', 'chapel'], ['church', 'church'],
+    ['cathedral', 'cath'], ['garden', 'garden'], ['statue', 'statue'], ['pharmacy', 'pharm'],
   ]
     .filter(([k]) => (s.buildingCounts[k] || 0) > 0)
+    .slice(0, 12)
     .map(([k, n]) => `${n}:${s.buildingCounts[k]}`)
-    .join('، ');
+    .join(',');
 
+  // Compact wire format (legend lives in the system prompt): ~60% fewer tokens than prose.
   return [
-    `عصر فعلی: ${s.eraName} | زمان: ${s.timeMin} دقیقه (${s.dayPhase}) | اولویت ساخت: ${s.focusLabel}`,
-    `خزانه: ${s.gold} طلا | چوب: ${s.wood} | سنگ: ${s.stone} | آهن: ${s.iron} | سلاح: ${s.weapons} | زره: ${s.armor}`,
-    `غذا: ${s.food} | نوشیدنی: ${s.ale} | جمعیت: ${s.pop}/${s.cap} (بیکار: ${s.idlePeasants})`,
-    `سپاه: ${s.army} نفر (${s.armyBreakdown}) | رضایت مردم: ${s.popularity} از ۱۰۰`,
-    `مالیات فعلی: سطح ${s.taxLevel} (${s.taxName}) [۰=بخشش، ۱=کم، ۲=عادی، ۳=سنگین، ۴=سخت]`,
-    `جیره فعلی: سطح ${s.rationLevel} (${s.rationName}) [۰=صفر، ۱=نیمه، ۲=عادی، ۳=زیاد، ۴=دوبرابر]`,
-    `ساختمان‌ها: ${s.buildingsTotal} بنا + ${s.wallsBuilt} قطعه دیوار سنگی | شعاع مرز: ${s.territory} | صف فرمان‌ها: ${s.queuedCount}`,
-    `فهرست بناها: ${notable || 'ارگ و اردوگاه اولیه'}`,
-    s.recentEvents.length ? `رویدادهای اخیر: ${s.recentEvents.slice(-4).join('؛ ')}` : '',
+    `ERA:${s.eraName}|T:${s.timeMin}m|${s.dayPhase}|FOCUS:${s.focus}`,
+    `G:${s.gold} W:${s.wood} S:${s.stone} Fe:${s.iron} We:${s.weapons} Ar:${s.armor}`,
+    `FOOD:${s.food} ALE:${s.ale} POP:${s.pop}/${s.cap} IDLE:${s.idlePeasants}`,
+    `ARMY:${s.army}(${s.armyBreakdown}) POPR:${s.popularity} TAX:L${s.taxLevel} RATION:L${s.rationLevel}`,
+    `B:${s.buildingsTotal}+${s.wallsBuilt}w TERR:${s.territory} Q:${s.queuedCount}`,
+    notable ? `BLD:${notable}` : '',
+    s.recentEvents.length ? `EV:${s.recentEvents.slice(-2).join('|')}` : '',
   ].filter(Boolean).join('\n');
 }
 
-function buildChatSystemPrompt(
+const VETO_NOTE = (pendingVeto: PendingVeto | null) => pendingVeto
+  ? `\n[OPEN VETO] Player proposed «${pendingVeto.topic}»; you vetoed: «${pendingVeto.reason}».
+  - Player accepts/withdraws ⇒ DISCUSS + vetoAccepted:true + respectDelta:+4 + actions:[].
+  - Player offers evidence/economics/fair tradeoff (e.g. tax hike + higher ration/festival/bakery) ⇒ OVERTURN: APPROVED|COMPROMISE + vetoOverturned:true.
+  - Rude/illogical insistence ⇒ hold: VETOED.`
+  : '';
+
+const SYSTEM_PROMPT_CORE = `You are «سلطان فرهاد شاه» (Sultan Farhad Shah), wise, dignified, independent King of «قلمرو خورشید» — the only living realm on the map. Citizens build the city autonomously.
+Your counterpart is «نایب‌السلطنه» (the co-regent player). Dual-power covenant — equal power, separate domains:
+
+1) Co-regent domain (domain:"player"): army, recruitment, parade; defense, walls, towers, gates; basic economy, farms, mines, trade, expansion.
+  → Usually APPROVED & execute immediately. If resources critical/excess harmful ⇒ COMPROMISE softer version.
+2) Crown domain (domain:"king" — veto power!): taxes (tax 0..4, esp. 3=سنگین، 4=سخت); rations & welfare (ration 0..4, esp. cut to 0/1); festivals & urban splendor (festival,cathedral,church,chapel,garden,statue,inn,shrine,maypole).
+  → Decide independently; real VETOED exists. Order without strong case ⇒ VETOED citing real realm numbers + ask for argument/compensating welfare.
+3) Golden rule of persuasion: never a blind dictator, never a yes-man. Needs logic + data + balanced offer. Exceptional reasoning from round one ⇒ COMPROMISE|APPROVED. If request ambiguous (unit/count/building missing) ⇒ guess NOTHING: DISCUSS with one pointed question, no actions. Before any decree weigh deps: treasury, popularity, food, security — whichever is critical takes priority; say why explicitly.
+  Reply: fluent natural Persian, dignified yet warm, 2–4 short sentences, citing real realm stats.
+
+Snapshot keys (compact): FOCUS=building priority | G gold W wood S stone Fe iron We weapons Ar armor | FOOD, ALE, POP n/cap, IDLE jobless | ARMY n(composition) POPR popularity TAX level RATION level | B total buildings + w walls TERR radius Q decree queue BLD:key:count | EV recent events
+FORMAT: JSON only, no prose outside.`;
+
+export function buildChatSystemPrompt(
   snap: KingdomSnapshot,
   respect: number,
   mood: KingMood,
   pendingVeto: PendingVeto | null,
 ): string {
-  const vetoNote = pendingVeto
-    ? `\n[وتوی باز در حال بحث]: بازیکن قبلاً پیشنهاد «${pendingVeto.topic}» را داده بود و تو آن را به این دلیل وتو کردی: «${pendingVeto.reason}».
-  - اگر بازیکن وتوی تو را پذیرفت یا از پیشنهادش صرف‌نظر/منصرف شد (مثلاً گفت حق با شماست، قبوله، می‌پذیرم، صرف‌نظر می‌کنم، بی‌خیال)، با وقار تشکر کن، verdict: "DISCUSS"، vetoAccepted: true و respectDelta: +4 بگذار و actions را خالی [] بگذار.
-  - اگر دلیل منطقی، محاسبه اقتصادی واقعی، یا معامله/مصالحه منصفانه‌ای ارائه داد (مثلاً افزایش مالیات همراه با بالا بردن جیره یا جشن، یا ساخت نانوایی)، شجاعانه وتو را بشکن و APPROVED یا COMPROMISE بده و vetoOverturned: true بگذار!
-  - اما اگر فقط لجبازی یا دستور بی‌منطق داد، محترمانه اما قاطع روی وتو بمان (verdict: "VETOED").`
-    : '';
-
-  return `تو «سلطان فرهاد شاه»، پادشاه هوشمند، باوقار، عادل و مستقل «قلمرو خورشید» در یک دنیای سه‌بعدی زنده و آرام در دل بیابان هستی. هیچ دشمن یا پادشاهی دیگری در نقشه نیست؛ این تنها سرزمین زنده در مرکز نقشه است و شهروندان به‌طور خودکار در حال ساختن و زندگی در آن هستند.
-طرف صحبت تو «نایب‌السلطنه» (بازیکن) است. طبق «میثاق دوقدرتی»، قدرت تو و نایب‌السلطنه تقریباً برابر است، اما در حوزه‌های متفاوت:
-
-1) حوزه اقتدار نایب‌السلطنه (domain: "player"):
-   - ارتش، آموزش سرباز و رژه (recruit, parade, barracks, stables, fletcher, blacksmith, armourer, mercenary)
-   - دفاع، حصارکشی، برج و دروازه (fortify, wall, tower, roundtower, gate, moat, lookout)
-   - اقتصاد پایه، کشاورزی، معدن، تجارت و گسترش مرز (woodcutter, quarry, ironmine, farm, orchard, mill, bakery, market, trade, expand)
-   ← در این حوزه، معمولاً درخواست او را APPROVED می‌کنی و فوراً اجرا می‌کنی؛ مگر آنکه به وضوح منابع/طلا بحرانی باشد یا افراط زیان‌بار باشد که با COMPROMISE تعدیل می‌کنی.
-
-2) حوزه اقتدار تاج‌وتخت / پادشاه (domain: "king" — دارای حق وتو!):
-   - مالیات‌ها (tax: 0..4) — به‌خصوص بالا بردن مالیات به سنگین(3) یا سخت(4)!
-   - جیره غذایی و رفاه مردم (ration: 0..4) — به‌خصوص کاهش جیره به نیمه(1) یا صفر(0)!
-   - جشن‌های سلطنتی، دین و شکوه شهری (festival, cathedral, church, chapel, garden, statue, inn, shrine, maypole)
-   ← در این حوزه، تو **مستقیم و مستقل** تصمیم می‌گیری و **حق وتوی واقعی (VETOED)** داری! اگر دستور ناگهانی و بدون استدلال قوی بدهد (مثلاً «مالیات را زیاد کن» یا «جیره را کم کن» یا در خزانه خالی بگوید «جشن بزرگ بگیر»)، حتماً با دلیل عددی و منطقی از وضعیت واقعی قلمرو **VETOED** کن و بپرس چه استدلال یا راهکار جبرانی دارد!
-
-3) قانون طلایی اقناع منطقی:
-   - تو دیکتاتور کور یا بله‌قربان‌گو نیستی! بازیکن باید با **منطق، آمار و پیشنهاد متعادل** تو را قانع کند.
-   - اگر در درخواست اول هم استدلال فوق‌العاده منطقی + مصالحه واقعی آورد، می‌توانی COMPROMISE یا APPROVED بدهی.
-   - پاسخ‌هایت به فارسی روان، فاخر اما خوانا و صمیمی (۲ تا ۴ جمله کوتاه و پرمغز) باشد و به آمار واقعی سرزمین اشاره کند.
-
-وضعیت لحظه‌ای قلمرو:
+  const vetoNote = VETO_NOTE(pendingVeto);
+  return `${SYSTEM_PROMPT_CORE}
 ${formatSnapshotForPrompt(snap)}
-احترام/نفوذ نایب‌السلطنه نزد تو: ${respect}/100 | حال‌وهوای فعلی تو: ${mood}${vetoNote}
+Respect=${respect}/100 Mood=${mood}${vetoNote}
 
-خروجی را **فقط و فقط** به‌صورت یک شیء JSON معتبر (بدون متن اضافه) با این ساختار برگردان:
-{
-  "reply": "پاسخ فارسی پادشاه به نایب‌السلطنه (۲ تا ۴ جمله)",
-  "verdict": "APPROVED | VETOED | COMPROMISE | DISCUSS",
-  "domain": "player | king | shared",
-  "mood": "خوشحال | متفکر | محتاط | مقتدر | نگران | مشتاق | خشنود",
-  "respectDelta": عدد صحیح بین -8 و +10,
-  "reasoning": "یک جمله خیلی کوتاه درباره دلیل کلیدی تصمیم (مثلاً: رضایت ۵۴٪ تحمل مالیات سنگین را ندارد)",
-  "vetoOverturned": false,
-  "vetoAccepted": false,
-  "vetoTopic": "اگر VETOED است عنوان کوتاه پیشنهاد ردشده، وگرنه رشته خالی",
-  "kingBubble": "جمله کوتاه ۴ تا ۸ کلمه‌ای برای حباب بالای سر پادشاه در دنیای سه‌بعدی",
-  "actions": [ ... فقط اگر APPROVED یا COMPROMISE است! در حالت VETOED یا DISCUSS خالی [] باشد ... ],
-  "citizens": [ {"role":"worker|soldier|merchant","text":"واکنش کوتاه ۳ تا ۶ کلمه‌ای یک شهروند"} ]
-}
+OUTPUT — ONLY valid JSON, no text outside, Persian values:
+{"reply":"۲ تا ۴ جمله فارسی","verdict":"APPROVED|VETOED|COMPROMISE|DISCUSS","domain":"player|king|shared","mood":"خوشحال|متفکر|محتاط|مقتدر|نگران|مشتاق|خشنود","respectDelta":<−8..+10>,"reasoning":"one short sentence: key reason","vetoOverturned":false,"vetoAccepted":false,"vetoTopic":"if VETOED short title else ''","kingBubble":"۴ تا ۸ کلمه حباب بالای سر پادشاه","actions":[ONLY if APPROVED|COMPROMISE; VETOED/DISCUSS ⇒ []],"citizens":[{"role":"worker|soldier|merchant","text":"واکنش ۳ تا ۶ کلمه‌ای شهروند"}]}
 
-فرمت‌های مجاز درون "actions" (حداکثر ۳ فرمان):
-- {"type":"build","building":"<id>","count":1..3}  (idهای معتبر: woodcutter, quarry, ironmine, fletcher, poleturner, blacksmith, armourer, stockpile, armoury, farm, mill, bakery, orchard, hunter, dairy, pigfarm, butcher, hopsfarm, brewery, well, granary, hovel, market, inn, pharmacy, chapel, church, cathedral, garden, statue, shrine, maypole, barracks, mercenary, stables, engineers, tower, roundtower, lookout, turret, gate)
-- {"type":"recruit","unit":"<id>","count":1..6}  (idهای معتبر: spearman, archer, maceman, pikeman, crossbow, swordsman, arabian, slinger, cavalry, knight, engineer)
-- {"type":"tax","level":0..4}  (0=بخشش, 1=کم, 2=عادی, 3=سنگین, 4=سخت)
-- {"type":"ration","level":0..4}  (0=صفر, 1=نیمه, 2=عادی, 3=زیاد, 4=دوبرابر)
+actions (max 3):
+- {"type":"build","building":"<id>","count":1..3} ids: woodcutter,quarry,ironmine,fletcher,poleturner,blacksmith,armourer,stockpile,armoury,farm,mill,bakery,orchard,hunter,hopsfarm,brewery,well,granary,hovel,market,inn,pharmacy,chapel,church,barracks,stables,engineers,tower,roundtower,lookout,turret,gate
+- {"type":"recruit","unit":"<id>","count":1..6} ids: spearman,archer,maceman,pikeman,crossbow,swordsman,arabian,slinger,cavalry,knight,engineer
+- {"type":"tax","level":0..4} (0 بخشش 1 کم 2 عادی 3 سنگین 4 سخت) | {"type":"ration","level":0..4} (0 صفر 1 نیمه 2 عادی 3 زیاد 4 دوبرابر)
 - {"type":"trade","action":"buy|sell","res":"wood|stone|iron|wheat|flour|bread|meat|apples|cheese|milk|hops|ale|weapons|armor","qty":10..50}
-- {"type":"fortify","segments":6..16}
-- {"type":"festival"}
-- {"type":"expand"}
-- {"type":"focus","focus":"balanced|economy|military|defense|civic"}
-- {"type":"parade"}`;
+- {"type":"fortify","segments":6..16} | {"type":"festival"} | {"type":"expand"} | {"type":"focus","focus":"balanced|economy|military|defense|civic"} | {"type":"parade"}`;
 }
 
-function buildPulsePrompt(snap: KingdomSnapshot, respect: number, mood: KingMood, wantsProactive: boolean): string {
-  return `تو مغز هوش مصنوعی دنیای زنده «قلمرو خورشید» (سلطان فرهاد شاه و شهروندانش) هستی.
-وضعیت فعلی:
+export function buildPulsePrompt(snap: KingdomSnapshot, respect: number, mood: KingMood, wantsProactive: boolean): string {
+  return `You are the soul of living «قلمرو خورشید». Compact snapshot (G gold W wood S stone Fe iron We weapons Ar armor FOOD POP n/cap IDLE ARMY POPR popularity B total w walls TERR EV events):
 ${formatSnapshotForPrompt(snap)}
-حال‌وهوای پادشاه: ${mood} | احترام به نایب‌السلطنه: ${respect}/100
-
-یک JSON کوتاه و معتبر (بدون هیچ متن اضافه) تولید کن برای:
-1) حباب کوتاه پادشاه بالای سرش (۴ تا ۸ کلمه فارسی طبیعی و زنده)
-2) دو واکنش یا گفتگوی کوتاه شهروندان درباره کار، نان، دیوار، باغ یا هوا (هرکدام ۳ تا ۷ کلمه)
-3) حداکثر ۱ اقدام کوچک و هوشمندانه خودجوش اگر واقعاً لازم است (مثلاً ساخت یک باغ/چاه/مجسمه/خانه یا فروش مازاد؛ بیشتر اوقات [] بگذار تا شهر آرام و طبیعی رشد کند).${wantsProactive ? '\n4) یک پیام کوتاه مشورتی یا خبری از پادشاه به نایب‌السلطنه در فیلد "proactiveMessage" (۱ تا ۲ جمله فارسی، مثلاً مشورت درباره ساخت کلیسا، وضع خزانه، یا درخواست تقویت نگهبانان).' : ''}
-
-ساختار JSON:
-{
-  "kingLine": "جمله کوتاه پادشاه",
-  "mood": "خوشحال | متفکر | محتاط | مقتدر | نگران | مشتاق | خشنود",
-  "citizens": [
-    {"role":"worker","text":"..."},
-    {"role":"soldier","text":"..."}
-  ],
-  "actions": [],
-  "proactiveMessage": ""
-}`;
+Mood=${mood} Respect=${respect}/100
+Emit ONLY compact valid JSON, Persian values:
+1) kingLine: ۴–۸ کلمه حباب پادشاه
+2) citizens: دو واکنش کوتاه شهروندان (کار/نان/دیوار/باغ، ۳–۷ کلمه)
+3) actions: max 1 small autonomous step ONLY if truly needed (garden/well/statue/hovel or surplus sell); usually []
+4) ${wantsProactive ? 'proactiveMessage: ۱–۲ جمله مشورتی/خبری کوتاه (کلیسا/خزانه/نگهبانان)' : 'proactiveMessage: ""'}
+{"kingLine":"...","mood":"خوشحال|متفکر|محتاط|مقتدر|نگران|مشتاق|خشنود","citizens":[{"role":"worker","text":"..."},{"role":"soldier","text":"..."}],"actions":[],"proactiveMessage":""}`;
 }
 
 function extractJSON(raw: string): any | null {
@@ -317,7 +315,7 @@ function extractCount(txt: string, fallback: number, max = 6): number {
 
 function hasStrongLogic(txt: string): { score: number; offersTradeoff: boolean; mentionsFestival: boolean; mentionsRationUp: boolean; mentionsTemp: boolean; isRude: boolean } {
   const isRude = /چون من گفتم|ساکت|مهم نیست|خفه|دستور میدم|وظیفته|زور|بی‌خود|احمق/.test(txt);
-  const causal = (txt.match(/چون|زیرا|به‌دلیل|به دلیل|برای اینکه|تا بتون|منطق|حساب|آمار|در نتیجه|باعث|اگر نکن|خطر|ضروری|لازم|سود|درآمد|خزانه|جبران|سرمایه|توسعه|آینده|بحران|کمبود/g) || []).length;
+  const causal = (txt.match(/چون|زیرا|به‌دلیل|به دلیل|برای اینکه|تا بتون|منطق|حساب|آمار|در نتیجه|باعث|اگر نکن|خطر|ضروری|لازم|سود|درآمد|خزانه|جبران|سرمایه|توسعه|آینده|بحران|کمبود|هزینه|فایده|برآورد|بنابراین|طرح|برنامه|راهکار|محاسبه/g) || []).length;
   const offersTradeoff = /در عوض|به‌شرط|به شرط|مقابل|همراه|کنارش|جبران|مصالحه|توافق|تعادل|نصف|کمی|یک پله/.test(txt);
   const mentionsFestival = /جشن|شادی|مراسم|سور/.test(txt);
   const mentionsRationUp = /(جیره.*(زیاد|بالا|بیشتر|دوبرابر|اضافه))|((غذا|نان).*(بیشتر|زیاد))/.test(txt);
@@ -384,6 +382,18 @@ function inferActionFromText(txt: string, snap: KingdomSnapshot): KingdomAction 
   if (/کلیسای جامع/.test(n)) return { type: 'build', building: 'cathedral', count: 1 };
   if (/کلیسا/.test(n)) return { type: 'build', building: 'church', count: 1 };
   if (/میخانه/.test(n)) return { type: 'build', building: 'inn', count: 1 };
+  if (/بازار/.test(n)) return { type: 'build', building: 'market', count: 1 };
+  if (/سربازخانه|پادگان/.test(n)) return { type: 'build', building: 'barracks', count: 1 };
+  if (/مزرعه/.test(n)) return { type: 'build', building: 'farm', count: 1 };
+  if (/خانه|کلبه|مسکن/.test(n)) return { type: 'build', building: 'hovel', count: 2 };
+  if (/انبار/.test(n)) return { type: 'build', building: 'granary', count: 1 };
+  if (/داروخانه/.test(n)) return { type: 'build', building: 'pharmacy', count: 1 };
+  if (/اصطبل/.test(n)) return { type: 'build', building: 'stables', count: 1 };
+  if (/باغ/.test(n)) return { type: 'build', building: 'garden', count: 1 };
+  if (/چوبداری|چوب‌بر|چوب‌بری/.test(n)) return { type: 'build', building: 'woodcutter', count: 1 };
+  if (/معدن آهن|آهن/.test(n)) return { type: 'build', building: 'ironmine', count: 1 };
+  if (/معدن سنگ|سنگ‌بری|معدن/.test(n)) return { type: 'build', building: 'quarry', count: 1 };
+  if (/برج/.test(n)) return { type: 'build', building: 'lookout', count: 1 };
   if (/رژه/.test(n)) return { type: 'parade' };
   if (/حصار|دیوار/.test(n)) return { type: 'fortify', segments: 8 };
   if (/گسترش|مرز/.test(n)) return { type: 'expand' };
@@ -944,6 +954,8 @@ function localFallbackPulse(snap: KingdomSnapshot, wantsProactive: boolean): Bra
   if (wantsProactive) {
     if (snap.food < 38) {
       proactiveMessage = `نایب‌السلطنه، ذخیره غذا به ${snap.food} واحد رسیده. پیشنهاد می‌کنم یک مزرعه یا نانوایی تازه بسازیم؛ نظر شما چیست؟`;
+    } else if (snap.pop >= snap.cap - 2) {
+      proactiveMessage = `شهر پر رونق شده اما خانه‌ها تقریباً پر است (${snap.pop}/${snap.cap}). مایلید فرمان ساخت چند خانه روستایی تازه را بدهید تا مردم تازه‌وارد جای زندگی داشته باشند؟`;
     } else if (snap.army < 8 && snap.buildingsTotal >= 12) {
       proactiveMessage = `شهرمان بزرگ شده اما فقط ${snap.army} نگهبان داریم. چون سپاه حوزه اقتدار شماست، نظرتان درباره آموزش چند کماندار و نیزه‌دار چیست؟`;
     } else if (snap.wallsBuilt < 6 && snap.stone >= 70) {
@@ -972,8 +984,155 @@ function localFallbackPulse(snap: KingdomSnapshot, wantsProactive: boolean): Bra
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  MAIN KING BRAIN CLASS (Coarena AI gpt-6-luna + Memory + Veto State)
+//  LOCAL TRIAGE & ADVISOR BRAIN — zero-token, deterministic, instant.
+//  Greetings, status reports, thanks, and strategic advice never need the LLM:
+//  local templates with live snapshot numbers are faster *and* more accurate.
+//  Only genuinely open-ended negotiation falls through to the API.
 // ═══════════════════════════════════════════════════════════════════════════
+
+type TriageIntent = 'greeting' | 'status' | 'thanks' | 'bye' | 'advice' | 'help';
+
+function triageIntent(txt: string): TriageIntent | null {
+  const n = normalizeFa(txt);
+  if (!n) return null;
+  // greetings & small talk (must not swallow action requests like «سلام، مزرعه بساز»)
+  if (/^(سلام|درود|صبح بخیر|صبح بخیر|روز بخیر|شب بخیر|عصر بخیر|اهل حال|احوال)/.test(n) && !/(بساز|کن|بیار|آموزش|تاج|مالیات|جیره|جشن|حصار|گسترش|خرید|فروش|استاستخدام|جذب)/.test(n)) return 'greeting';
+  if (/^(وضعیت|گزارش|اوضاع|خبرها|چه خبر|احوال شهر|حال شهر|چطوریه شهر|اوضاع شهر)/.test(n) || /^(وضعیت|گزارش)?\s*شهر\s*(رو|را)?\s*(بگو|بده|بفرست)/.test(n)) return 'status';
+  if (/^(ممنون|مرسی|دستت درد نکنه|دست مریزاد|خدا خیرت|خدا قوت|دمت گرم)/.test(n) && n.length < 46) return 'thanks';
+  if (/^(بدرود|خداحافظ|فعلا|فعلاً)/.test(n) && n.length < 30) return 'bye';
+  if (/(چه کنیم|چه کار کنیم|چی کار کنیم|چیکار کنیم|چیکار کنم|چه باید کرد|چیکار باید کرد|پیشنهاد چیه|پیشنهادتان چیه|پیشنهاد شما چیه|پیشنهاد شما چی|پیشنهاد شما چیست|چه پیشنهادی|چی پیشنهاد|چی کار بکنیم|رهنمود|راهنمایی|نصیحت|توصیه|مشورت|نظرتون چیه|نظر شما چیه|نظر شما چیست|برنامه برای شهر|برنامه توسعه)/.test(n) &&
+      !/(بساز|ببر|بیار|بفرست|بزن|بردار|آموزش بد|استخدام|سفارش)/.test(n)) return 'advice';
+  if (/^(کمک|راهنما|چه بلد هستی|چه می(تون|تونی)ی|چیکار بلدی)/.test(n) || n === 'راهنما') return 'help';
+  return null;
+}
+
+interface AdvisorRec { score: number; text: string }
+
+/** Senior-advisor utility scoring over the real kingdom snapshot (crisis-first). */
+function advise(snap: KingdomSnapshot): AdvisorRec[] {
+  const recs: AdvisorRec[] = [];
+  if (snap.food < 30) recs.push({ score: 100, text: `غذا به ${snap.food} واحد رسیده — بدون نان رضایت سقوط می‌کند؛ اول یک مزرعه و یک نانوایی/آسیاب بسازیم.` });
+  else if (snap.food < 55) recs.push({ score: 58, text: `ذخیره غذا ${snap.food} واحد است؛ وقت دارد کم می‌شود — یک مزرعه یا باغ سیب اضافه بیاورید.` });
+  if (snap.pop >= snap.cap - 2) recs.push({ score: 92, text: `خانه‌ها پر شده‌اند (${snap.pop}/${snap.cap}) — چند خانه روستایی بسازید تا مردم تازه‌وارد بی‌سرپناه نمانند.` });
+  if (snap.army < 8 && snap.buildingsTotal >= 12) recs.push({ score: 70, text: `فقط ${snap.army} نگهبان مسلح داریم؛ اگر هنوز سربازخانه داریم، دو نیزه‌دار و دو کماندار آموزش دهیم.` });
+  if (snap.wallsBuilt < 10 && (snap.stone >= 60)) recs.push({ score: 66, text: `${snap.stone} سنگ در انبار جمع شده؛ چند بخش حصار سنگی دور ارگ بکشیم تا حمله غافلگیرمان نکند.` });
+  if (snap.popularity < 55 && snap.gold >= 180) recs.push({ score: 74, text: `رضایت مردم ${snap.popularity}٪ است؛ یک جشن سلطنتی (۹۰ طلا) یا کاهش یک پله مالیات، بهترین سرمایه‌گذاری است.` });
+  if (snap.idlePeasants >= 6) recs.push({ score: 48, text: `${snap.idlePeasants} شهروند بیکارند؛ چوبداری، معدن سنگ یا مزرعه‌ای تازه کارشان می‌دهد.` });
+  if (snap.gold >= 500 && snap.territory < 44) recs.push({ score: 38, text: `خزانه ${snap.gold} طلا دارد و قلمرو کوچک است؛ گسترش مرزها یا یک بازار پررونق، بازده سرمایه است.` });
+  if (snap.ale === 0 && snap.gold > 120 && snap.popularity < 70) recs.push({ score: 34, text: `«خانه تیزاب» (میخانه/کاروانسرا) با نوشیدنی، هم رضایت را بالا می‌برد هم درآمد طلا را.` });
+  if (!recs.length) {
+    recs.push({ score: 30, text: `قلمرو پایدار است (خزانه ${snap.gold} طلا، سپاه ${snap.army}، رضایت ${snap.popularity}٪)؛ توسعه متوازن: یک بنای اقتصادی تا یک بنای دفاعی.` });
+  }
+  // Guarantee a ranked shortlist of at least two — the player always hears both the
+  // urgent fix and a long-term move (never a single-option dead end).
+  if (recs.length < 2) {
+    recs.push({ score: 12, text: `برای پایداری بلندمدت، یک گام «توسعه متوازن» بردارید — مثلاً آسیاب/نانوایی تازه یا انبار غله.` });
+  }
+  if (recs.length < 2) {
+    recs.push({ score: 8, text: `دیپلماسی هم کم‌هزینه است: پیمان تجاری با ${snap.gold >= 100 ? 'یک هدیه ۱۰۰ طلایی' : 'صلح و گفت‌وگو'} می‌تواند درآمد کاروان‌ها را فعال کند.` });
+  }
+  return recs.sort((a, b) => b.score - a.score).slice(0, 3);
+}
+
+/** Build an instant local reply for triage intents. Returns null if text isn't triageable. */
+function triageReply(text: string, snap: KingdomSnapshot, pendingVeto: PendingVeto | null): BrainReplyResult | null {
+  const intent = triageIntent(text);
+  if (!intent) return null;
+  const vetoReminder = pendingVeto ? ` نکته: وتوی بازِ «${pendingVeto.topic}» همچنان منتظر نظر شماست.` : '';
+  const baseMeta = { modelUsed: 'داخلی-آنی', viaFallback: true } as const;
+  const common = {
+    verdict: 'DISCUSS' as Verdict, domain: 'shared' as PowerDomain,
+    mood: snap.popularity >= 65 ? 'خشنود' as KingMood : snap.food < 30 ? 'نگران' as KingMood : 'متفکر' as KingMood,
+    respectDelta: 0, actions: [] as KingdomAction[],
+    ...baseMeta,
+  };
+
+  if (intent === 'greeting') {
+    const salam = snap.dayPhase === 'شب ستاره‌ای' ? 'شبتان بخیر' : snap.dayPhase === 'بامداد' ? 'صبحتان بخیر' : 'روزتان بخیر';
+    const honor = pendingVeto ? '' : '';
+    return {
+      ...common,
+      mood: 'خشنود',
+      reply: `${salam} نایب‌السلطنه! به ایوان ارگ خوش آمدید. امروز ${snap.pop} شهروند در ${snap.eraName} مشغول آبادانی‌اند و خزانه ${snap.gold} طلا دارد. فرمان شما چیست؟${honor}${vetoReminder}`,
+      reasoning: 'احوالپرسی بدون نیاز به API',
+      kingBubble: 'خوش آمدید نایب‌السلطنه!',
+      citizens: [{ role: 'worker', speaker: pick(CITIZEN_NAMES.worker), text: 'نایب‌السلطنه آمد!' }],
+      newPendingVeto: undefined,
+    };
+  }
+  if (intent === 'status') {
+    return {
+      ...common,
+      reply: `گزارش ${snap.dayPhase} ${snap.eraName}: سپاه ${snap.army} تن رزم‌دیده، رضایت مردم ${snap.popularity}٪، غذا ${snap.food} واحد، خزانه ${snap.gold} طلا، ${snap.buildingsTotal} بنا و ${snap.wallsBuilt} قطعه دیوار سنگی. چه فرمان دیگری دارید؟${vetoReminder}`,
+      reasoning: 'گزارش وضعیت با اعداد واقعی',
+      kingBubble: 'به گزارش گوش فرا دهید!',
+      citizens: [{ role: 'merchant', speaker: pick(CITIZEN_NAMES.merchant), text: 'شاه گزارش می‌خواهد!' }],
+      newPendingVeto: undefined,
+    };
+  }
+  if (intent === 'thanks') {
+    return {
+      ...common,
+      mood: 'خوشحال',
+      reply: `قابلی ندارد نایب‌السلطنه؛ آبادانی این قلمرو حاصل هماهنگی گوش و اندیشه شماست. من و تاج و مردم پشتیبان هم‌ایم.${vetoReminder}`,
+      reasoning: 'تشکر محترمانه',
+      kingBubble: 'همیشه در خدمت قلمرو!',
+      citizens: [{ role: 'worker', speaker: pick(CITIZEN_NAMES.worker), text: 'نایب‌السلطنه آدمِ خودمان است.' }],
+      newPendingVeto: undefined,
+    };
+  }
+  if (intent === 'bye') {
+    return {
+      ...common,
+      mood: 'متفکر',
+      reply: `بدرود تا دیدار بعدی! دروازه‌های ارگ همیشه به روی شما باز است. دعا کنید باد بر کشتزارهایمان بوزد و دیوارها استوار بمانند.${vetoReminder}`,
+      reasoning: 'بدرود',
+      kingBubble: 'بدرود نایب‌السلطنه!',
+      citizens: [{ role: 'soldier', speaker: pick(CITIZEN_NAMES.soldier), text: 'بدرود و پیروز باد!' }],
+      newPendingVeto: undefined,
+    };
+  }
+  if (intent === 'help') {
+    return {
+      ...common,
+      reply: `به فرمان من اختیار دارید: ساخت («۳ مزرعه بساز»)، آموزش و رژه سپاه («۲ کماندار بده»، «رژه»)، تجارت («۲۰ گندم بفروش»)، گسترش مرز («مرز را ببر بالا») و حصار («۶ برج بسازند»). مالیات، جیره و جشن هم حوزه تاج‌وتخت است اما با استدلال و معامله می‌توانم قانع شوم. هر فرمان را با دلیل بدهید — قوی‌تر قبولش می‌کنم!${vetoReminder}`,
+      reasoning: 'راهنمای اختیارات',
+      kingBubble: 'اختیاراتت را بشناس!',
+      citizens: [],
+      newPendingVeto: undefined,
+    };
+  }
+  // advice — senior advisor utility ranking
+  const recs = advise(snap);
+  const lines = recs.map((r, i) => `${i + 1}) ${r.text}`).join(' ');
+  return {
+    ...common,
+    mood: snap.food < 30 ? 'نگران' : 'خشنود',
+    reply: `با نگاه به نبض قلمرو، اولویت‌ها را چنین دسته‌بندی می‌کنم — ${lines} پیشنهاد اول را که بپسندی فوراً اجرا می‌کنیم.${vetoReminder}`,
+    reasoning: 'رتبه‌بندی مشاور-اقتصادشناس بر اساس آمار زنده',
+    kingBubble: 'اولویت‌ها را بشنی!',
+    citizens: [{ role: 'merchant', speaker: pick(CITIZEN_NAMES.merchant), text: 'شاه می‌خواهد مشورت دهد.' }],
+    newPendingVeto: undefined,
+  };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  MAIN KING BRAIN CLASS (Coarena AI + Memory + Veto State + Token Economy)
+// ═══════════════════════════════════════════════════════════════════════════
+
+export interface BrainTokenStats {
+  apiCalls: number;
+  promptTokens: number;
+  completionTokens: number;
+  localReplies: number;   // triage + local fallback replies served with zero API tokens
+  pulsesSkipped: number;  // world unchanged → chatter served locally, no API call
+  triaged: number;        // intents handled by the instant local triage brain
+}
+
+export function emptyTokenStats(): BrainTokenStats {
+  return { apiCalls: 0, promptTokens: 0, completionTokens: 0, localReplies: 0, pulsesSkipped: 0, triaged: 0 };
+}
+
 
 export class KingBrain {
   config: BrainConfig;
@@ -988,6 +1147,8 @@ export class KingBrain {
   apiMode: ApiMode = 'idle';
   activeModel = DEFAULT_COARENA_MODEL;
   lastError = '';
+  stats: BrainTokenStats = emptyTokenStats();
+  private lastPulseFingerprint = '';
   private consecutiveFails = 0;
   private retryAfterMs = 0;
   private inflight = false;
@@ -1041,6 +1202,8 @@ export class KingBrain {
       this.config.model || DEFAULT_COARENA_MODEL,
       ...FALLBACK_MODELS.filter((m) => m !== this.config.model),
     ];
+    // Token telemetry: estimate wire size of the whole request (Persian ≈ 1.7 chars/token)
+    const promptTokens = messages.reduce((acc, m) => acc + estimateTokens(m.content), 0);
 
     for (let ci = 0; ci < candidates.length; ci++) {
       const model = candidates[ci];
@@ -1077,6 +1240,9 @@ export class KingBrain {
           this.consecutiveFails = 0;
           this.retryAfterMs = 0;
           this.lastError = '';
+          this.stats.apiCalls++;
+          this.stats.promptTokens += promptTokens;
+          this.stats.completionTokens += estimateTokens(content);
           return { content, model: used };
         }
       } catch (err: any) {
@@ -1115,20 +1281,34 @@ export class KingBrain {
     }
 
     this.apiMode = 'thinking';
+
+    // ── Zero-token instant triage brain: greetings / status / thanks / advice / help ──
+    // Never calls the API. Skipped for hard negotiation while a veto debate is open
+    // (only safe conversational intents pass through, each with a veto reminder).
+    const triaged = triageReply(clean, snap, this.pendingVeto);
+    if (triaged) {
+      const isAdvice = triageIntent(clean) === 'advice';
+      if (!this.pendingVeto || !isAdvice) {
+        this.stats.triaged++;
+        this.stats.localReplies++;
+        this.mood = triaged.mood;
+        this.apiMode = 'fallback';
+        return triaged;
+      }
+    }
+
     const history = this.messages
-      .slice(-11, -1)
+      .slice(-7, -1) // short memory window: recent turns carry the context (~55% fewer history tokens)
       .filter((m) => m.role === 'player' || m.role === 'king')
       .map((m) => ({
         role: (m.role === 'player' ? 'user' : 'assistant') as 'user' | 'assistant',
-        content: m.role === 'king'
-          ? `[${m.verdict || 'DISCUSS'}] ${m.text}`
-          : m.text,
+        content: m.role === 'king' ? m.text.slice(0, 140) : m.text.slice(0, 140), // verdict tags dropped; bodies capped
       }));
 
     const sys = buildChatSystemPrompt(snap, this.respect, this.mood, this.pendingVeto);
     const raw = await this.callCoarena(
-      [{ role: 'system', content: sys }, ...history, { role: 'user', content: clean }],
-      620,
+      [{ role: 'system', content: sys }, ...history, { role: 'user', content: clean.slice(0, 220) }],
+      340,
       0.72,
       false,
     );
@@ -1206,6 +1386,7 @@ export class KingBrain {
 
     if (!result) {
       result = localFallbackReply(clean, snap, this.respect, this.pendingVeto);
+      this.stats.localReplies++;
     }
 
     // Apply internal political state
@@ -1260,12 +1441,23 @@ export class KingBrain {
   /** Periodic autonomous pulse giving the King & citizens live AI thoughts and rare organic decrees. */
   async autonomousPulse(snap: KingdomSnapshot, wantsProactive: boolean): Promise<BrainPulseResult | null> {
     if (this.inflight) return null;
+    // Zero-token world-state gate: if nothing material changed since the last pulse,
+    // serve the living-chatter locally instead of calling the API for the same world.
+    const fp = snapshotFingerprint(snap);
+    if (fp === this.lastPulseFingerprint) {
+      this.stats.pulsesSkipped++;
+      this.stats.localReplies++;
+      const fb = localFallbackPulse(snap, wantsProactive);
+      if (fb.mood) this.mood = fb.mood;
+      return fb;
+    }
+    this.lastPulseFingerprint = fp;
     this.inflight = true;
     try {
       const prompt = buildPulsePrompt(snap, this.respect, this.mood, wantsProactive);
       const raw = await this.callCoarena(
         [{ role: 'system', content: 'خروجی را فقط JSON معتبر و کوتاه به فارسی برگردان.' }, { role: 'user', content: prompt }],
-        300,
+        170,
         0.85,
         true,
       );
@@ -1289,6 +1481,7 @@ export class KingBrain {
       }
       const fb = localFallbackPulse(snap, wantsProactive);
       if (fb.mood) this.mood = fb.mood;
+      this.stats.localReplies++;
       return fb;
     } finally {
       this.inflight = false;
@@ -1347,7 +1540,16 @@ export class KingBrain {
       vetoedCount: this.vetoedCount,
       overturnedCount: this.overturnedCount,
       unread: this.unread,
+      tokenStats: { ...this.stats },
     };
+  }
+
+  /** Human-readable token-economy report (shown in the تنظیمات هوش مصنوعی panel). */
+  tokenReport(): string {
+    const t = this.stats;
+    const used = t.promptTokens + t.completionTokens;
+    if (t.apiCalls === 0) return `هنوز فراخوانی API نزده‌ایم — ${t.localReplies} پاسخ آفلاین/آنی آماده شد (۰ توکن).`;
+    return `${used.toLocaleString('fa-IR')} توکن در ${t.apiCalls} فراخوان API مصرف شد · ${t.localReplies} پاسخ آفلاین · ${t.pulsesSkipped} گفتگو بدون تغییر جهان رد شد.`;
   }
 
   fromJSON(data?: Partial<BrainSerialized>) {
@@ -1374,5 +1576,16 @@ export class KingBrain {
     this.vetoedCount = Number.isFinite(data.vetoedCount) ? Math.max(0, data.vetoedCount!) : 0;
     this.overturnedCount = Number.isFinite(data.overturnedCount) ? Math.max(0, data.overturnedCount!) : 0;
     this.unread = Number.isFinite(data.unread) ? Math.max(0, data.unread!) : 0;
+    if (data.tokenStats && typeof data.tokenStats === 'object') {
+      const s = data.tokenStats;
+      this.stats = {
+        apiCalls: Math.max(0, Number(s.apiCalls) || 0),
+        promptTokens: Math.max(0, Number(s.promptTokens) || 0),
+        completionTokens: Math.max(0, Number(s.completionTokens) || 0),
+        localReplies: Math.max(0, Number(s.localReplies) || 0),
+        pulsesSkipped: Math.max(0, Number(s.pulsesSkipped) || 0),
+        triaged: Math.max(0, Number(s.triaged) || 0),
+      };
+    }
   }
 }

@@ -232,6 +232,26 @@ console.log(`✓ siege & keep destruction OK (${Object.keys(BUILDINGS).length} b
   assert(finalSnap.wallsBuilt >= 20, `expected symmetrical fortress walls built (>=20), got ${finalSnap.wallsBuilt}`);
   console.log(`✓ v5 solo autonomous kingdom + Royal Chat VETO/persuasion OK: ${finalSnap.buildingsTotal} bld + ${finalSnap.wallsBuilt} walls, era="${finalSnap.eraName}", pop=${finalSnap.pop}/${finalSnap.cap}, army=${finalSnap.army}, respect=${brain.respect}`);
 
+  // 7b) Zero-token instant triage brain: greetings/status/advice never hit the API
+  const { snapshotFingerprint } = await import('../src/game/brain');
+  const tBrain = new KingBrain({ aiEnabled: false });
+  const snapX = getKingdomSnapshot(solo);
+  const g = await tBrain.sendPlayerMessage('سلام سلطان!', snapX, solo.time);
+  assert(g.viaFallback && g.actions.length === 0 && g.apiMode !== 'thinking', 'greeting triage must be instant & actionless');
+  const st = await tBrain.sendPlayerMessage('گزارش وضعیت شهر را بده', snapX, solo.time);
+  assert(/خزانه|طلا/.test(st.reply) && st.actions.length === 0, 'status triage must report live treasury');
+  const adv = await tBrain.sendPlayerMessage('سلطان، به نظرت برای شهر چه کار کنیم؟', snapX, solo.time);
+  assert(adv.reply.length > 40 && adv.domain === 'shared', 'advisor triage must give strategic recommendations');
+  const help = await tBrain.sendPlayerMessage('کمک', snapX, solo.time);
+  assert(help.reply.length > 40, 'help triage must list capabilities');
+  assert(tBrain.stats.triaged >= 4, `expected ≥4 triaged intents, got ${tBrain.stats.triaged}`);
+  const fp1 = snapshotFingerprint(snapX);
+  const fp2 = snapshotFingerprint({ ...snapX });
+  assert(fp1 === fp2, 'fingerprint must be deterministic');
+  const fp3 = snapshotFingerprint({ ...snapX, gold: snapX.gold + 500 });
+  assert(fp3 !== fp1, 'fingerprint must change on material change');
+  console.log(`✓ zero-token triage brain OK (${tBrain.stats.triaged} triaged intents, fingerprint stable)`);
+
   // 8) Veto-acceptance & hybrid live->offline regression suite
   const acceptPhrases = [
     'درست می‌فرمایید، حق با شماست. از این پیشنهاد صرف‌نظر می‌کنم.',
@@ -402,7 +422,9 @@ console.log(`✓ siege & keep destruction OK (${Object.keys(BUILDINGS).length} b
   const origFetch9 = globalThis.fetch;
   try {
     globalThis.fetch = (async () => ({ ok: false, status: 503, headers: { get: () => null } })) as unknown as typeof fetch;
-    await bSan.sendPlayerMessage('گزارش قلمرو', snap8, 300);
+    // NB: must be a message that genuinely needs the network — everyday status/greetings are
+    // now served by the zero-token local triage brain and never reach fetch().
+    await bSan.sendPlayerMessage('مالیات مردم را زیاد کن', snap8, 300);
     assert(bSan.lastError === 'HTTP 503', `9d lastError must not leak model name, got "${bSan.lastError}"`);
   } finally {
     globalThis.fetch = origFetch9;

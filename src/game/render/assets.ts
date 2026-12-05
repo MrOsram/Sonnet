@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { TILE_FILES } from '../data';
+import { TRIM_COLORS } from './characters';
 
 export const BASE = 'crusader/';
 
@@ -720,10 +721,17 @@ export const PART = { torso: 0, armR: 1, armL: 2, legR: 3, legL: 4, horseA: 5, h
 const SHOULDER = 0.416, HIP = 0.282;
 const KNOWN_BONES = new Set([0, 2, 4, 5, 8, 9, 10, 32, 33, 34, 55, 56, 57, 58, 60, 61, 62, 63]);
 
+function hexRgb(hex: number): [number, number, number] {
+  return [(hex >> 16) & 255, (hex >> 8) & 255, hex & 255];
+}
+
 /**
  * Lift dark raw glTF linear-baked vertex colors into vibrant, natural sRGB hues
  * and classify per-vertex PBR properties (`tintMask`, `matClass`):
- *   matClass: 0.0=cloth, 0.25=skin(SSS wrap), 0.48=hair/beard, 0.60=leather/wood, 0.86=steel, 1.0=gold
+ *   matClass: 0.0=cloth, 0.12=cloth trim, 0.25=skin(SSS wrap), 0.36=horse coat,
+ *             0.48=hair/beard/mane, 0.60=leather/wood, 0.86=steel, 1.0=gold
+ * Per-person skin/hair/coat tones are applied later in the shader from the
+ * CharacterStudio-style trait manifest (see characters.ts).
  */
 const BARE_HEAD_UNITS = new Set(['peasant', 'slave', 'engineer', 'tunneler', 'slinger', 'ladderman']);
 const OPEN_FACE_UNITS = new Set(['lord', 'peasant', 'slave', 'engineer', 'tunneler', 'slinger', 'ladderman', 'archer']);
@@ -758,11 +766,27 @@ function enhanceUnitVertex(
       } else if (BARE_HEAD_UNITS.has(unitName)) {
         // Natural dark warm chestnut hair cap (replaces bald clay heads!)
         const isCrown = y > 0.494;
-        const isBack = y > 0.462 && z < -0.004;
+        const isBack = y > 0.456 && z < -0.006;
         const isSide = y > 0.482 && Math.abs(x) > 0.023 && z < 0.007;
-        if (isCrown || isBack || isSide) {
+        const isSideburn = y > 0.462 && y < 0.488 && Math.abs(x) > 0.031 && z > -0.004 && z < 0.014;
+        if (isCrown || isBack || isSide || isSideburn) {
           const darkShift = unitName === 'engineer' ? 14 : unitName === 'tunneler' ? -10 : 0;
           return [clamp(62 + darkShift), clamp(43 + darkShift), clamp(29 + darkShift), 0.0, 0.48];
+        }
+        // Painted mustache above the lip (3D beard mesh adds the chin for some, per-instance)
+        if (y > 0.457 && y < 0.467 && z > 0.012 && Math.abs(x) > 0.003 && Math.abs(x) < 0.021) {
+          return [58, 41, 28, 0.0, 0.48];
+        }
+      } else if (OPEN_FACE_UNITS.has(unitName)) {
+        // Archer / desert swordsman: painted mustache + soft jaw shadow beard
+        if (y > 0.497 || (y > 0.466 && z < -0.011)) {
+          return [52, 37, 26, 0.0, 0.48];
+        }
+        if (y > 0.457 && y < 0.467 && z > 0.012 && Math.abs(x) > 0.003 && Math.abs(x) < 0.021) {
+          return [54, 39, 27, 0.0, 0.48];
+        }
+        if (y > 0.444 && y < 0.457 && z > 0.010 && Math.abs(x) < 0.023) {
+          return [96, 72, 56, 0.0, 0.48]; // sun-darkened jaw stubble tone (shader hair-tints it)
         }
       } else if (y > 0.497 || (y > 0.466 && z < -0.011)) {
         return [52, 37, 26, 0.0, 0.48];
@@ -773,6 +797,8 @@ function enhanceUnitVertex(
       if (y < 0.455) { sr *= 0.85; sg *= 0.83; sb *= 0.81; } // chin/neck crease AO
       else if (z > 0.016 && y > 0.478 && y < 0.488 && Math.abs(x) > 0.005 && Math.abs(x) < 0.020) {
         sr *= 0.90; sg *= 0.88; sb *= 0.86; // soft eye-socket shade
+      } else if (z > 0.021 && y >= 0.466 && y < 0.484 && Math.abs(x) < 0.006) {
+        sr = Math.min(244, sr + 12); sg = Math.min(194, sg + 6); sb = Math.min(156, sb + 4); // nose-bridge highlight
       } else if (z > 0.020 && y > 0.466 && y < 0.479) {
         sr = Math.min(242, sr + 8); sg = Math.min(190, sg + 3); // warm cheek/nose bounce
       }
@@ -826,9 +852,20 @@ function enhanceUnitVertex(
     return [unitName === 'lord' ? 74 : 84, unitName === 'lord' ? 46 : 58, unitName === 'lord' ? 30 : 38, 0.0, 0.62];
   }
 
-  // 9) Subtle woven collar rim on peasants for sharper neckline readability
-  if (unitName === 'peasant' && y >= 0.422 && y <= 0.440 && Math.abs(x) < 0.036) {
-    return [230, 218, 194, 0.35, 0.0];
+  // 9) Contrast cloth trim (matClass 0.12): collar band, sleeve cuffs & tunic hem.
+  //    Fixed per-body colors from TRIM_COLORS so outfits read as tailored, not flat.
+  {
+    const ax = Math.abs(x);
+    // Bands chosen against the REAL LCUN cloth vertex distribution (see tools/asset-check.ts):
+    // skirt hem ~y0.13-0.15, waist sash ~y0.255-0.27, collar/neckline ~y0.40-0.415.
+    const isHem = y >= 0.128 && y <= 0.152 && ax < 0.078;
+    const isSash = y >= 0.255 && y <= 0.271 && ax < 0.062;
+    const isCollar = y >= 0.400 && y <= 0.414 && ax < 0.048;
+    if (isCollar || isSash || isHem) {
+      const [tr, tg, tb] = hexRgb(TRIM_COLORS[unitName] ?? 0xd8c49a);
+      const shade = isSash ? 0.82 : isHem ? 0.9 : 1.0;
+      return [clamp(tr * shade), clamp(tg * shade), clamp(tb * shade), 0.0, 0.12];
+    }
   }
 
   // 10) Fabric / tunics / trousers / cloaks — smooth tonal lift + crisp saturation
@@ -862,21 +899,27 @@ function enhanceUnitVertex(
   return [lr, lg, lb, tintMask, 0.0];
 }
 
-/** Add subtle stylized eyes & brows flush against exposed human faces (zero uncanny clutter). */
+/** Add subtle stylized almond eyes, brows & mouth flush against exposed human faces (zero uncanny clutter). */
 function buildFaceAccents(isKing: boolean): THREE.BufferGeometry[] {
   const parts: THREE.BufferGeometry[] = [];
   const eyeCol = 0x20150e;
   const browCol = isKing ? 0x2a1c14 : 0x3b281c;
-  for (const sx of [-0.0095, 0.0095]) {
-    const eye = new THREE.SphereGeometry(0.0031, 6, 5);
-    eye.scale(1.05, 0.9, 0.55);
-    eye.translate(sx, 0.480, 0.0258);
+  for (const sx of [-0.0105, 0.0105]) {
+    const eye = new THREE.SphereGeometry(0.0038, 6, 5);
+    eye.scale(1.18, 0.92, 0.55);
+    eye.translate(sx, 0.4805, 0.0260);
     parts.push(tagGeo(eye, eyeCol, 0, [0, 0, 0], 0.0, 0.60, 1.0));
 
-    const brow = new THREE.BoxGeometry(0.0076, 0.0020, 0.0020);
+    const brow = new THREE.BoxGeometry(0.0082, 0.0021, 0.0020);
     brow.rotateZ(sx > 0 ? (isKing ? -0.10 : -0.04) : (isKing ? 0.10 : 0.04));
-    brow.translate(sx, 0.4852, 0.0254);
+    brow.translate(sx, 0.4860, 0.0256);
     parts.push(tagGeo(brow, browCol, 0, [0, 0, 0], 0.0, 0.48, 1.0));
+  }
+  // Small calm mouth line under the nose (hidden naturally on the bearded King)
+  if (!isKing) {
+    const mouth = new THREE.BoxGeometry(0.0085, 0.0018, 0.0020);
+    mouth.translate(0, 0.4615, 0.0250);
+    parts.push(tagGeo(mouth, 0x7a4a36, 0, [0, 0, 0], 0.0, 0.25, 1.0));
   }
   return parts;
 }
@@ -1193,11 +1236,11 @@ function buildHorse(armored: boolean): THREE.BufferGeometry {
 
   const body = new THREE.CapsuleGeometry(0.105, 0.38, 5, 10);
   body.rotateX(Math.PI / 2); body.translate(0, 0.33, 0);
-  parts.push(tagGeo(body, coat, 0, [0, 0, 0], 0.0, 0.48));
+  parts.push(tagGeo(body, coat, 0, [0, 0, 0], 0.0, 0.36)); // 0.36 = horse coat (per-instance palette in shader)
 
   const chest = new THREE.SphereGeometry(0.11, 8, 6);
   chest.scale(0.95, 1.0, 1.15); chest.translate(0, 0.34, 0.19);
-  parts.push(tagGeo(chest, armored ? steel : coat, 0, [0, 0, 0], 0.0, armored ? 0.88 : 0.48));
+  parts.push(tagGeo(chest, armored ? steel : coat, 0, [0, 0, 0], 0.0, armored ? 0.88 : 0.36));
 
   const saddle = new THREE.BoxGeometry(0.225, armored ? 0.19 : 0.11, armored ? 0.44 : 0.24);
   saddle.translate(0, armored ? 0.31 : 0.37, -0.01);
@@ -1210,7 +1253,7 @@ function buildHorse(armored: boolean): THREE.BufferGeometry {
   const neckPiv: [number, number, number] = [0, 0.36, 0.19];
   const neck = new THREE.CapsuleGeometry(0.058, 0.19, 4, 8);
   neck.rotateX(-0.82); neck.translate(0, 0.46, 0.25);
-  parts.push(tagGeo(neck, armored ? steel : coat, 8, neckPiv, 0.0, armored ? 0.88 : 0.48));
+  parts.push(tagGeo(neck, armored ? steel : coat, 8, neckPiv, 0.0, armored ? 0.88 : 0.36));
 
   const maneBox = new THREE.BoxGeometry(0.032, 0.19, 0.045);
   maneBox.rotateX(-0.82); maneBox.translate(0, 0.5, 0.21);
@@ -1218,7 +1261,7 @@ function buildHorse(armored: boolean): THREE.BufferGeometry {
 
   const head = new THREE.CapsuleGeometry(0.046, 0.14, 4, 8);
   head.rotateX(Math.PI / 2 - 0.38); head.translate(0, 0.54, 0.38);
-  parts.push(tagGeo(head, coat, 8, neckPiv, 0.0, 0.48));
+  parts.push(tagGeo(head, coat, 8, neckPiv, 0.0, 0.36));
 
   if (armored) {
     const chanfron = new THREE.BoxGeometry(0.06, 0.035, 0.15);
@@ -1247,7 +1290,7 @@ function buildHorse(armored: boolean): THREE.BufferGeometry {
   for (const [x, z, p] of legs) {
     const l = new THREE.CylinderGeometry(0.03, 0.021, 0.28, 6);
     l.translate(x, 0.14, z);
-    parts.push(tagGeo(l, coat, p, [x, 0.28, z], 0.0, 0.48));
+    parts.push(tagGeo(l, coat, p, [x, 0.28, z], 0.0, 0.36));
     const hoof = new THREE.CylinderGeometry(0.023, 0.025, 0.04, 6);
     hoof.translate(x, 0.02, z);
     parts.push(tagGeo(hoof, 0x241912, p, [x, 0.28, z], 0.0, 0.60));
@@ -1559,17 +1602,38 @@ export function injectAnim(mat: THREE.Material, depth = false, uRimCol?: { value
         #ifdef USE_BATCHING_COLOR
           vColor *= getBatchingColor( getIndirectIndex( gl_DrawID ) );
         #endif
-        // Subtle per-person natural skin & hair tone diversity (zero clone crowds!)
+        // CharacterStudio-style trait palettes (characters.ts): aStyle.x = skin tone
+        // or horse coat index, aStyle.y = hair/mane color index. Ratios are linear-space
+        // conversions of SKIN_TONES / HAIR_COLORS / COAT_COLORS vs the sculpted base colors.
         if (aMat.y > 0.16 && aMat.y < 0.34) {
-          float sk = aStyle.x; // -1..+1 warm desert skin shift
-          vColor.rgb *= vec3(1.0 + sk * 0.11, 1.0 + sk * 0.14 - abs(sk) * 0.02, 1.0 + sk * 0.17);
-        } else if (aMat.y > 0.42 && aMat.y < 0.53 && position.y > 0.43) {
-          float hr = aStyle.y; // 0=espresso, 0.5=warm chestnut, 1=distinguished silver-gray
-          vec3 elder = vec3(0.46, 0.43, 0.39);
-          vec3 auburn = vec3(0.18, 0.085, 0.042);
-          if (hr > 0.78) vColor.rgb = mix(vColor.rgb, elder, smoothstep(0.78, 1.0, hr));
-          else if (hr > 0.35) vColor.rgb = mix(vColor.rgb, auburn, smoothstep(0.35, 0.78, hr) * 0.65);
-          else vColor.rgb *= mix(0.55, 1.05, hr / 0.35);
+          float tone = floor(aStyle.x + 0.5);
+          vec3 ratio = vec3(1.0);
+          if (tone < 0.5) ratio = vec3(0.265, 0.180, 0.133);       // deep bronze
+          else if (tone < 1.5) ratio = vec3(0.401, 0.269, 0.184);  // bronze
+          else if (tone < 2.5) ratio = vec3(0.557, 0.402, 0.271);  // warm tan
+          else if (tone > 3.5) ratio = vec3(1.146, 1.330, 1.428);  // light warm (3 = sculpted base)
+          vColor.rgb *= ratio;
+        } else if (aMat.y > 0.34 && aMat.y < 0.42) {
+          float coat = floor(aStyle.x + 0.5);
+          if (coat > 0.5 && coat < 1.5) vColor.rgb *= vec3(1.14, 0.84, 0.81);       // chestnut
+          else if (coat > 1.5 && coat < 2.5) vColor.rgb *= vec3(0.10, 0.14, 0.28);  // black
+          else if (coat > 2.5 && coat < 3.5) {                                       // dapple gray
+            float lum = dot(vColor.rgb, vec3(0.3333));
+            vColor.rgb = mix(vec3(lum * 1.55), vColor.rgb, 0.22);
+          } else if (coat > 3.5) vColor.rgb *= vec3(2.00, 2.98, 3.14);               // palomino (0 = bay base)
+        } else if (aMat.y > 0.42 && aMat.y < 0.53 && position.y > 0.25) {
+          float hc = floor(aStyle.y + 0.5);
+          vec3 target = vec3(0.042, 0.021, 0.012); // dark brown (sculpted base)
+          if (hc < 0.5) target = vec3(0.024, 0.011, 0.007);       // espresso
+          else if (hc > 1.5 && hc < 2.5) target = vec3(0.157, 0.060, 0.019); // chestnut
+          else if (hc > 2.5 && hc < 3.5) target = vec3(0.278, 0.078, 0.021); // auburn
+          else if (hc > 3.5 && hc < 4.5) target = vec3(0.438, 0.226, 0.078); // sandy
+          else if (hc > 4.5) target = vec3(0.514, 0.468, 0.391);             // silver elder
+          float shade = clamp(dot(vColor.rgb, vec3(0.3333)) / 0.027, 0.55, 1.45);
+          vColor.rgb = target * shade;
+        } else if (aMat.y > 0.08 && aMat.y < 0.16) {
+          // Cloth trim: gentle per-person value shift so collar/cuffs/hem never look flat
+          vColor.rgb *= 0.92 + fract(aStyle.w * 7.31) * 0.16;
         }
         vColor.rgb *= mix( 1.0, 0.72, clamp( aAnim.w, 0.0, 1.0 ) );
         vMatClass = aMat.y;
@@ -1589,7 +1653,8 @@ export function injectAnim(mat: THREE.Material, depth = false, uRimCol?: { value
         else if (vMatClass > 0.76) roughnessFactor = 0.26;
         else if (vMatClass > 0.54) roughnessFactor = 0.50;
         else if (vMatClass > 0.40) roughnessFactor = 0.56;
-        else if (vMatClass > 0.16) roughnessFactor = 0.62;`,
+        else if (vMatClass > 0.16) roughnessFactor = 0.62;
+        else if (vMatClass > 0.08) roughnessFactor = 0.52;`,
       );
       sh.fragmentShader = sh.fragmentShader.replace(
         '#include <metalnessmap_fragment>',
@@ -1623,7 +1688,7 @@ export function injectAnim(mat: THREE.Material, depth = false, uRimCol?: { value
       'vec3 transformed = animPos;',
     );
   };
-  mat.customProgramCacheKey = () => 'anim_v4_pbr_' + (depth ? 'd' : 'm');
+  mat.customProgramCacheKey = () => 'anim_v5_chars_' + (depth ? 'd' : 'm');
 }
 
 export function injectFlagWave(mat: THREE.Material, uTime: { value: number }) {
