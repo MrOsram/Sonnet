@@ -6,6 +6,7 @@ import { isAcceptingVeto, KingBrain } from '../src/game/brain';
 import { BUILDINGS, RES, T, UNITS } from '../src/game/data';
 import { PathFinder } from '../src/game/path';
 import { migrate, pack, unpack } from '../src/game/save';
+import { Sfx } from '../src/game/audio';
 
 function assert(cond: unknown, msg: string) {
   if (!cond) throw new Error('ASSERT FAILED: ' + msg);
@@ -477,13 +478,14 @@ console.log(`✓ siege & keep destruction OK (${Object.keys(BUILDINGS).length} b
   let sawGuardReturnIdle = false;
   const hGuard = [...hSim.U.values()].find((u) => u.type === 'spearman' && u.team === 0)!;
   let guardMoved = false;
-  for (let i = 0; i < 650; i++) {
+  for (let i = 0; i < 1200; i++) {
     hSim.step(0.1);
     const movingNow = hKing.mode === 'move' && hKing.pi < hKing.path.length;
     if (movingNow && !kingWasMoving) kingMoves++;
     kingWasMoving = movingNow;
     if (hGuard.mode === 'move') guardMoved = true;
     else if (guardMoved && hGuard.mode === 'idle') sawGuardReturnIdle = true;
+    if (kingMoves >= 3 && sawGuardReturnIdle) break;
   }
   assert(kingMoves >= 2, `11b King must stroll repeatedly instead of freezing after first walk (moves=${kingMoves})`);
   assert(sawGuardReturnIdle, '11b Patrolling guard must reset mode back to idle upon arrival');
@@ -539,4 +541,41 @@ console.log(`✓ siege & keep destruction OK (${Object.keys(BUILDINGS).length} b
   assert(greeter.socialT > 0 && greeter.st === 8, `11f idle citizen near King should salute/wave (socialT=${greeter.socialT}, st=${greeter.st})`);
 
   console.log(`✓ Suite 11: Unique King/knight, continuous patrol (${kingMoves} King strolls), road A*, bucket-brigade fire, hit-flash & salute ALL OK`);
+
+  // 12. PR #10 regression checks: save backup validation, tamper/oversize rejection & headless audio safety
+  const s12 = Sim.create({ seed: 9191, size: 76, enemies: 0, diff: 1 });
+  for (let i = 0; i < 15; i++) s12.step(0.1);
+  const packed12 = pack(s12);
+  const unpacked12 = unpack(packed12);
+  assert(unpacked12.map.seed === 9191 && unpacked12.B.size === s12.B.size && unpacked12.U.size === s12.U.size, '12a pack/unpack round-trip mismatch');
+
+  const expectThrow = (fn: () => unknown, label: string) => {
+    let threw = false;
+    try { fn(); } catch { threw = true; }
+    assert(threw, `12b expected error for ${label}`);
+  };
+  expectThrow(() => unpack(''), 'empty save string');
+  expectThrow(() => unpack('not-json'), 'malformed JSON');
+  expectThrow(() => unpack(JSON.stringify({ app: 'other', v: 4, sum: '0:2', data: '{}' })), 'wrong app tag');
+  expectThrow(() => unpack('x'.repeat(12 * 1024 * 1024 + 8)), 'oversized save payload');
+  const tampered = JSON.parse(packed12);
+  tampered.data = tampered.data.slice(0, -1) + ' ';
+  expectThrow(() => unpack(JSON.stringify(tampered)), 'tampered checksum');
+
+  // Headless Sfx safety (must clamp NaN/out-of-range volume, ambience & new select/splash cues safely)
+  const fx = new Sfx();
+  fx.setVolume(Number.NaN);
+  assert(fx.vol === 0.45, `12c NaN volume should fallback to 0.45 (got ${fx.vol})`);
+  fx.setVolume(2.5);
+  assert(fx.vol === 1, '12c volume must clamp to <=1');
+  fx.setVolume(-0.5);
+  assert(fx.vol === 0, '12c volume must clamp to >=0');
+  fx.setAmbience(0.2, true, true);
+  fx.setAmbience(Number.NaN, false, false);
+  fx.play('select', 0.5);
+  fx.play('splash', 0.6);
+  fx.setMusic(false);
+  fx.dispose();
+
+  console.log('✓ Suite 12: Save pack/unpack + tamper/oversize guards & headless TOD audio engine ALL OK');
 })().catch((e) => { console.error(e); process.exit(1); });

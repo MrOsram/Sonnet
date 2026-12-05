@@ -363,11 +363,16 @@ export class Engine {
     uSunDir: { value: new THREE.Vector3(0.5, 0.6, -0.4) },
     uSunCol: { value: new THREE.Color(0xfff5d4) },
     uNight: { value: 0 },
+    uTime: { value: 0 },
   };
   uFlagTime = { value: 0 };
   uWaterTime = { value: 0 };
   uWaterDay = { value: 1 };
   uBuildGrid = { value: 0 };
+  lastDayLevel = 1;
+  private dprScale = 1;
+  private dprLowTicks = 0;
+  private dprHighTicks = 0;
 
   sim!: Sim; lib: AssetLib; q: Quality;
   canvas: HTMLCanvasElement; overlay: HTMLCanvasElement; octx: CanvasRenderingContext2D;
@@ -405,6 +410,9 @@ export class Engine {
   firePots!: THREE.InstancedMesh;
   birdMesh!: THREE.InstancedMesh;
   birds: Bird[] = [];
+  lanternMesh: THREE.InstancedMesh | null = null;
+  lanternMat: THREE.MeshBasicMaterial | null = null;
+  lanternTex: THREE.CanvasTexture | null = null;
   particles = new Particles();
 
   ghosts: THREE.Mesh[] = [];
@@ -491,6 +499,48 @@ export class Engine {
     this.buildFlag();
     this.buildProjectiles();
     this.buildBirds();
+    this.buildLanterns();
+  }
+
+  /** Soft additive golden hearth/lantern halos shown over occupied buildings at dusk & night. */
+  private buildLanterns() {
+    if (typeof document === 'undefined') return;
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 64;
+    const g = cv.getContext('2d');
+    if (g) {
+      const grad = g.createRadialGradient(32, 32, 2, 32, 32, 30);
+      grad.addColorStop(0.0, 'rgba(255, 240, 190, 0.95)');
+      grad.addColorStop(0.28, 'rgba(255, 185, 86, 0.55)');
+      grad.addColorStop(0.65, 'rgba(255, 130, 36, 0.16)');
+      grad.addColorStop(1.0, 'rgba(255, 100, 15, 0.0)');
+      g.fillStyle = grad;
+      g.fillRect(0, 0, 64, 64);
+    }
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    this.lanternTex = tex;
+    const mat = new THREE.MeshBasicMaterial({
+      map: tex,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+    this.lanternMat = mat;
+    const geo = new THREE.PlaneGeometry(1.15, 1.15);
+    const cap = 160;
+    const im = new THREE.InstancedMesh(geo, mat, cap);
+    im.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    im.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3);
+    im.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    im.count = 0;
+    im.visible = false;
+    im.frustumCulled = false;
+    im.renderOrder = 6;
+    this.lanternMesh = im;
+    this.scene.add(im);
   }
 
   /** One-time procedural desert sky + sunlit sand + solar lobe PMREM IBL for realistic steel, gold & water reflections. */
@@ -550,6 +600,9 @@ export class Engine {
 
   applyQuality(q: Quality) {
     this.q = q;
+    this.dprScale = 1;
+    this.dprLowTicks = 0;
+    this.dprHighTicks = 0;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, q.pixel));
     this.renderer.shadowMap.enabled = q.shadows;
     this.sun.castShadow = q.shadows;
@@ -582,24 +635,67 @@ export class Engine {
         }`,
       fragmentShader: `
         uniform vec3 uTop, uMid, uHorizon, uSunDir, uSunCol;
-        uniform float uNight;
+        uniform float uNight, uTime;
         varying vec3 vDir;
         float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+        float vnoise(vec2 p){
+          vec2 i = floor(p), f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+            mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
+            f.y
+          );
+        }
+        float fbm(vec2 p){
+          float a = 0.0;
+          a += 0.55 * vnoise(p); p = p * 2.07 + vec2(13.1, 7.4);
+          a += 0.30 * vnoise(p); p = p * 2.13 + vec2(5.7, 19.3);
+          a += 0.15 * vnoise(p);
+          return a;
+        }
         void main(){
           vec3 d = normalize(vDir);
           float h = clamp(d.y, 0.0, 1.0);
           vec3 col = mix(uHorizon, uMid, smoothstep(0.0, 0.28, h));
           col = mix(col, uTop, smoothstep(0.22, 0.88, h));
-          float sunDot = max(dot(d, normalize(uSunDir)), 0.0);
+          vec3 sunD = normalize(uSunDir);
+          float sunDot = max(dot(d, sunD), 0.0);
           col += uSunCol * (pow(sunDot, 220.0) * 1.4 + pow(sunDot, 14.0) * 0.28);
+
+          // Soft drifting desert cirrus clouds tinted warm gold at dusk & pale silver at night
+          if (d.y > 0.03) {
+            vec2 cuv = d.xz / (d.y + 0.24) * 1.35 + vec2(uTime * 0.0085, uTime * 0.0032);
+            float cl = fbm(cuv);
+            float cMask = smoothstep(0.54, 0.82, cl) * smoothstep(0.03, 0.22, d.y) * (1.0 - smoothstep(0.68, 0.98, d.y));
+            vec3 cDay = mix(vec3(0.98, 0.96, 0.91), uSunCol, 0.28 + pow(sunDot, 4.0) * 0.35);
+            vec3 cNight = vec3(0.18, 0.24, 0.38);
+            vec3 cCol = mix(cDay, cNight, uNight);
+            col = mix(col, cCol, cMask * mix(0.42, 0.22, uNight));
+          }
+
           // Warm horizon desert haze band
           float band = exp(-abs(d.y) * 11.0);
           col = mix(col, uHorizon, band * 0.55);
-          // Subtle twinkling stars at night
-          if (uNight > 0.05 && d.y > 0.08) {
-            vec2 g = floor(d.xz / (d.y + 0.15) * 90.0);
-            float st = step(0.992, hash(g));
-            col += vec3(0.85, 0.9, 1.0) * st * uNight * smoothstep(0.08, 0.3, d.y);
+
+          // Subtle twinkling starfield + glowing crescent moon at night
+          if (uNight > 0.04 && d.y > 0.06) {
+            vec2 g = floor(d.xz / (d.y + 0.15) * 92.0);
+            float r = hash(g);
+            float st = step(0.991, r);
+            float tw = 0.65 + 0.35 * sin(uTime * (1.6 + fract(r * 73.1) * 2.8) + r * 62.8);
+            col += vec3(0.86, 0.91, 1.0) * st * tw * uNight * smoothstep(0.06, 0.28, d.y);
+
+            // Crescent moon nestled in the opposite sky hemisphere
+            vec3 moonD = normalize(vec3(-sunD.x * 0.85, max(0.28, -sunD.y * 0.72 + 0.34), -sunD.z * 0.85));
+            float mDot = dot(d, moonD);
+            float halo = pow(max(mDot, 0.0), 36.0) * 0.28;
+            float disc = smoothstep(0.9986, 0.9992, mDot);
+            vec3 cutD = normalize(moonD + vec3(0.022, 0.014, 0.0));
+            float cut = smoothstep(0.9987, 0.9993, dot(d, cutD));
+            float crescent = max(0.0, disc - cut * 0.92);
+            col += vec3(0.76, 0.84, 0.98) * halo * uNight;
+            col += vec3(0.98, 0.96, 0.88) * crescent * uNight * 1.45;
           }
           gl_FragColor = vec4(col, 1.0);
         }`,
@@ -1325,14 +1421,60 @@ export class Engine {
   resize(w: number, h: number) {
     if (w < 2 || h < 2) return;
     this.w = w; this.h = h;
-    this.dpr = Math.min(window.devicePixelRatio || 1, this.q.pixel);
+    const baseDpr = Math.min(window.devicePixelRatio || 1, this.q.pixel);
+    const effDpr = Math.max(0.75, Math.min(baseDpr, baseDpr * this.dprScale));
+    this.dpr = effDpr;
+    this.renderer.setPixelRatio(effDpr);
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    this.overlay.width = Math.round(w * this.dpr);
-    this.overlay.height = Math.round(h * this.dpr);
-    this.octx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    this.particles.mat.uniforms.scale.value = (h * this.dpr) / 4.2;
+    this.overlay.width = Math.round(w * baseDpr);
+    this.overlay.height = Math.round(h * baseDpr);
+    this.octx.setTransform(baseDpr, 0, 0, baseDpr, 0, 0);
+    this.particles.mat.uniforms.scale.value = (h * effDpr) / 4.2;
+  }
+
+  /** Smoothly adapt WebGL pixel ratio on constrained GPUs so FPS stays fluid while keeping crisp 2D text overlay. */
+  adaptDpr(fps: number) {
+    if (this.w < 2 || this.h < 2 || !Number.isFinite(fps) || fps <= 0) return;
+    if (fps < 27) {
+      this.dprLowTicks++;
+      this.dprHighTicks = 0;
+      if (this.dprLowTicks >= 3 && this.dprScale > 0.72) {
+        this.dprLowTicks = 0;
+        this.dprScale = Math.max(0.72, +(this.dprScale - 0.12).toFixed(2));
+        this.resize(this.w, this.h);
+      }
+    } else if (fps >= 52 && this.dprScale < 1) {
+      this.dprHighTicks++;
+      this.dprLowTicks = 0;
+      if (this.dprHighTicks >= 5) {
+        this.dprHighTicks = 0;
+        this.dprScale = Math.min(1, +(this.dprScale + 0.08).toFixed(2));
+        this.resize(this.w, this.h);
+      }
+    } else {
+      this.dprLowTicks = 0;
+      this.dprHighTicks = 0;
+    }
+  }
+
+  /** Pick the living building under screen coordinates (cx, cy), if any. */
+  buildingAt(cx: number, cy: number): Building | null {
+    if (!this.sim) return null;
+    const hit = this.groundAt(cx, cy);
+    if (!hit) return null;
+    let best: Building | null = null;
+    let bestD = Infinity;
+    for (const b of this.sim.B.values()) {
+      const r = this.sim.rect(b);
+      if (hit.x >= r.x0 - 0.35 && hit.x <= r.x1 + 0.35 && hit.z >= r.z0 - 0.35 && hit.z <= r.z1 + 0.35) {
+        const bx = (r.x0 + r.x1) * 0.5, bz = (r.z0 + r.z1) * 0.5;
+        const d = (hit.x - bx) ** 2 + (hit.z - bz) ** 2;
+        if (d < bestD) { bestD = d; best = b; }
+      }
+    }
+    return best;
   }
 
   // ───────────────────────── picking ─────────────────────────
@@ -1550,6 +1692,8 @@ export class Engine {
     this.time += dt;
     this.uFlagTime.value = this.time;
     this.uWaterTime.value = this.time;
+    this.skyUniforms.uTime.value = this.time;
+    this.lib.uWindTime.value = this.time;
 
     if (this.previewMode) {
       this.taz += dt * 0.11;
@@ -1693,24 +1837,68 @@ export class Engine {
     this.uUnitRimCol.value.setRGB(0.28, 0.38, 0.62)
       .lerp(_c.setRGB(1.0, 0.66, 0.34), duskK)
       .lerp(_c.setRGB(1.0, 0.91, 0.74), day);
+    this.lastDayLevel = day;
+
+    // Warm forge coals, lamps & hearth embers glow brighter as dusk & desert night descend
+    const glowBoost = 1 + duskK * 0.45 + this.skyUniforms.uNight.value * 1.15;
+    for (const em of this.lib.nightEmissiveMats) {
+      em.mat.emissiveIntensity = Math.min(4.2, em.base * glowBoost);
+    }
   }
 
   updateFireLights() {
     const maxL = this.q.lights;
-    if (maxL <= 0) {
-      for (const pl of this.fireLights) pl.visible = false;
-      return;
-    }
+    const nightAmt = this.skyUniforms.uNight.value;
+    const duskGlow = Math.max(0, Math.min(1, (0.62 - this.lastDayLevel) * 2.1));
     const cands = this._fireCands;
     let count = 0;
+
+    // Instanced golden lantern & hearth glow billboards at dusk / night
+    const lMesh = this.lanternMesh;
+    const lMat = this.lanternMat;
+    let lCount = 0;
+    const showLanterns = !!lMesh && !!lMat && duskGlow > 0.04;
+    if (lMesh && lMat) {
+      lMesh.visible = showLanterns;
+      lMat.opacity = duskGlow * 0.78;
+    }
+    const camQ = this.camera.quaternion;
+
     for (const b of this.sim.B.values()) {
       if (b.prog < 1) continue;
-      if (b.type === 'campfire' || b.pitchFire > 0 || b.burn > 0) {
+      const isActiveFire = b.type === 'campfire' || b.pitchFire > 0 || b.burn > 0;
+      const isWarmHearth =
+        b.type === 'keep' || b.type === 'inn' || b.type === 'market' ||
+        b.type === 'blacksmith' || b.type === 'bakery' || b.type === 'armourer' ||
+        b.type === 'church' || b.type === 'cathedral' || b.type === 'chapel' ||
+        b.type === 'shrine' || b.type === 'barracks' || b.type === 'hovel' || b.type === 'gate';
+
+      if (showLanterns && lMesh && (isActiveFire || isWarmHearth) && lCount < 160) {
         const c = this.sim.center(b);
-        const d = (c.x - this.tx) ** 2 + (c.z - this.tz) ** 2;
-        if (d < 1600) {
-          const y = b.y + (b.type === 'campfire' ? 0.9 : 1.5);
-          const str = b.pitchFire > 0 ? 11 : b.burn > 0 ? 9 : 6;
+        const ld2 = (c.x - this.tx) ** 2 + (c.z - this.tz) ** 2;
+        if (ld2 < 2400) {
+          const flk = 0.88 + Math.sin(this.time * 5.2 + b.id * 2.7) * 0.12;
+          const sz = (b.type === 'keep' || b.type === 'cathedral' ? 2.5 : b.type === 'campfire' || b.burn > 0 ? 2.0 : b.type === 'inn' || b.type === 'market' || b.type === 'church' ? 1.85 : 1.15) * flk;
+          const hy = b.type === 'keep' ? 2.3 : b.type === 'cathedral' || b.type === 'church' ? 1.9 : b.type === 'campfire' ? 0.65 : b.type === 'hovel' ? 0.82 : 1.15;
+          _p.set(c.x, b.y + hy, c.z);
+          _m.compose(_p, camQ, _s.set(sz, sz, 1));
+          lMesh.setMatrixAt(lCount, _m);
+          if (isActiveFire) _c.setRGB(1.0, 0.56, 0.22);
+          else if (b.type === 'keep' || b.type === 'cathedral' || b.type === 'church' || b.type === 'shrine') _c.setRGB(1.0, 0.86, 0.48);
+          else _c.setRGB(1.0, 0.72, 0.34);
+          lMesh.setColorAt(lCount, _c);
+          lCount++;
+        }
+      }
+
+      if (maxL > 0 && (isActiveFire || (nightAmt > 0.18 && (b.type === 'keep' || b.type === 'inn' || b.type === 'market' || b.type === 'blacksmith' || b.type === 'bakery' || b.type === 'church' || b.type === 'cathedral')))) {
+        const c = this.sim.center(b);
+        const rawD = (c.x - this.tx) ** 2 + (c.z - this.tz) ** 2;
+        // Prioritize real fires over soft civic lanterns when slots are scarce
+        const d = isActiveFire ? rawD : rawD + 220;
+        if (rawD < 1600) {
+          const y = b.y + (b.type === 'campfire' ? 0.9 : b.type === 'keep' ? 2.1 : 1.45);
+          const str = b.pitchFire > 0 ? 11 : b.burn > 0 ? 9 : b.type === 'campfire' ? 6 : 3.2 * duskGlow;
           // Insertion-keep only top maxL closest lights (zero array allocations or full sort!)
           let pos = count;
           while (pos > 0 && cands[pos - 1].d > d) {
@@ -1730,7 +1918,18 @@ export class Engine {
         }
       }
     }
-    const nightBoost = 0.45 + this.skyUniforms.uNight.value * 1.8;
+
+    if (showLanterns && lMesh) {
+      lMesh.count = lCount;
+      lMesh.instanceMatrix.needsUpdate = true;
+      if (lMesh.instanceColor) lMesh.instanceColor.needsUpdate = true;
+    }
+
+    if (maxL <= 0) {
+      for (const pl of this.fireLights) pl.visible = false;
+      return;
+    }
+    const nightBoost = 0.45 + nightAmt * 1.85;
     for (let i = 0; i < this.fireLights.length; i++) {
       const pl = this.fireLights[i];
       if (i >= maxL || i >= count) { pl.visible = false; continue; }
@@ -2453,9 +2652,14 @@ export class Engine {
       this.firePots, this.unitShadows, this.teamDots, this.rings, this.selBox, this.birdMesh,
       this.cargoLogMesh, this.cargoSackMesh, this.cargoCrateMesh, this.cargoBucketMesh,
       this.hatStrawMesh, this.hatCapMesh, this.hatTurbanMesh, this.workToolMesh,
+      this.lanternMesh,
     ]) {
       if (o) { this.scene.remove(o); disposeMesh(o); }
     }
+    this.lanternTex?.dispose();
+    this.lanternTex = null;
+    this.lanternMat = null;
+    this.lanternMesh = null;
     this.particles.dispose();
     if (this.flagEntry) {
       this.flagEntry.geo.dispose();
