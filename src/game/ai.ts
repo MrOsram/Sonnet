@@ -669,6 +669,21 @@ export function autoKingdomHook(sim: Sim, dt: number) {
   let buildingInProg = 0;
   for (const b of sim.B.values()) if (b.team === 0 && b.prog < 1 && b.type !== 'wall') buildingInProg++;
 
+  // Self-healing autonomous city: repair fire/event-damaged buildings cleanly when stocked
+  for (const b of sim.B.values()) {
+    if (b.team === 0 && b.prog >= 1 && b.hp < b.maxHp * 0.92) {
+      const def = BUILDINGS[b.type];
+      const needStone = def.cost.stone ? Math.max(1, Math.round(def.cost.stone * 0.5 * (1 - b.hp / b.maxHp))) : 0;
+      const needWood = def.cost.stone ? 0 : Math.max(1, Math.round((def.cost.wood || 8) * 0.5 * (1 - b.hp / b.maxHp)));
+      if (R.stone >= needStone + 6 && R.wood >= needWood + 6) {
+        if (sim.repair(0, b.id)) {
+          sim.say(`معماران ${def.name} آسیب‌دیده را بازسازی کردند.`, 'good', 0);
+          break;
+        }
+      }
+    }
+  }
+
   // Gentle emergency market rebalance (never overrides King's tax/ration decrees dramatically)
   if (countDone(sim, 0, 'market') > 0) {
     if (st.foodTotal < 16 && R.gold > 110) sim.trade(0, 'bread', 10, true);

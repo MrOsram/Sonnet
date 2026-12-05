@@ -390,6 +390,10 @@ export class Controller {
   setSettings(patch: Partial<Settings>) {
     this.settings = { ...this.settings, ...patch };
     storeSettings(this.settings);
+    // Wake AudioContext immediately when the user interacts with volume/music controls
+    if ((patch.volume !== undefined && patch.volume > 0) || patch.music === true) {
+      this.audio.init();
+    }
     this.audio.setVolume(this.settings.volume);
     this.audio.setMusic(this.settings.music);
     if (this.engine) {
@@ -415,10 +419,11 @@ export class Controller {
   }
 
   private applyTodMode(mode: TodMode) {
+    if (this.engine) this.engine.todMode = mode;
     if (!this.sim) return;
-    if (mode === 'day') this.sim.tod = 0.44;
-    else if (mode === 'golden') this.sim.tod = 0.72;
-    else if (mode === 'night') this.sim.tod = 0.93;
+    if (mode === 'day') this.sim.tod = 0.42;
+    else if (mode === 'golden') this.sim.tod = 0.725;
+    else if (mode === 'night') this.sim.tod = 0.03;
   }
 
   async manualSave() {
@@ -598,8 +603,24 @@ export class Controller {
     on(el, 'wheel', (e: WheelEvent) => {
       e.preventDefault();
       this.audio.init();
-      this.engine.zoom(e.deltaY > 0 ? 1.1 : 0.91);
+      // Normalize mouse-wheel & precision trackpad deltas smoothly and zoom toward cursor
+      const lineScale = e.deltaMode === 1 ? 28 : e.deltaMode === 2 ? 240 : 1;
+      const dy = Math.max(-180, Math.min(180, e.deltaY * lineScale));
+      const factor = Math.exp(dy * 0.00125);
+      this.engine.zoomAt(factor, e.clientX, e.clientY);
+      this.userOrbitPauseT = 10;
     }, { passive: false });
+
+    // Double-click any desert landmark to glide smoothly toward it
+    on(el, 'dblclick', (e: MouseEvent) => {
+      if (this.chatOpen) return;
+      const hit = this.engine.groundAt(e.clientX, e.clientY);
+      if (hit) {
+        this.engine.setView(hit.x, hit.z);
+        this.engine.tdist = Math.min(this.engine.tdist, 20);
+        this.userOrbitPauseT = 10;
+      }
+    });
 
     // Smooth touch pan + two-finger pinch zoom & rotate
     on(el, 'touchstart', (e: TouchEvent) => {
@@ -634,7 +655,7 @@ export class Controller {
         const nd = Math.hypot(b.x - a.x, b.y - a.y);
         const na = Math.atan2(b.y - a.y, b.x - a.x);
         if (this.pinchDist > 8 && nd > 8) {
-          this.engine.zoom(Math.pow(this.pinchDist / nd, 0.92));
+          this.engine.zoomAt(Math.pow(this.pinchDist / nd, 0.92), (a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
         }
         let da = na - this.pinchAng;
         while (da > Math.PI) da -= Math.PI * 2;
@@ -659,15 +680,17 @@ export class Controller {
         if (this.chatOpen) { this.setChatOpen(false); return; }
         if (this.hideHud) { this.hideHud = false; this.pushUI(); return; }
       }
-      if (this.isTypingInInput(e) || this.chatOpen) return;
+      if (this.isTypingInInput(e) || this.chatOpen || e.ctrlKey || e.metaKey || e.altKey) return;
+      const tgt = e.target as HTMLElement | null;
+      const onInteractive = tgt && (tgt.tagName === 'BUTTON' || tgt.tagName === 'A');
       const code = e.code;
       this.keys.add(code);
-      if (code === 'Space') { e.preventDefault(); this.togglePause(); }
+      if (code === 'Space' && !onInteractive) { e.preventDefault(); this.togglePause(); }
       else if (code === 'KeyH') { this.toggleHud(); }
       else if (code === 'KeyC' || code === 'Home') { this.focusCenter(true); }
       else if (code === 'KeyK') { this.focusKing(); }
       else if (code === 'KeyO') { this.toggleAutoOrbit(); }
-      else if (code === 'KeyT' || code === 'Enter') { e.preventDefault(); this.setChatOpen(true); }
+      else if (code === 'KeyT' || (code === 'Enter' && !onInteractive)) { e.preventDefault(); this.setChatOpen(true); }
       else if (code === 'Digit1') this.setSpeed(1);
       else if (code === 'Digit2') this.setSpeed(2);
       else if (code === 'Digit3') this.setSpeed(4);
@@ -823,6 +846,7 @@ export class Controller {
     this.unsubSim?.();
     for (const f of this.cleanups) f();
     this.engine?.dispose();
+    this.assets?.dispose();
     this.audio.dispose();
   }
 }

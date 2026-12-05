@@ -1,7 +1,54 @@
 import React, { Suspense, useEffect, useState } from 'react';
-import { Crown, Download, Film, Maximize2, Package } from 'lucide-react';
+import { Crown, Download, Film, Maximize2, Package, RotateCcw } from 'lucide-react';
 import { GAMES } from './lalamoz/adapter';
 import { canInstallPwa, enterFullscreenLandscape, onInstallAvail, triggerInstallPwa } from './game/fullscreen';
+
+interface BoundaryState { hasError: boolean }
+class GameErrorBoundary extends React.Component<{ children: React.ReactNode; onReset?: () => void }, BoundaryState> {
+  state: BoundaryState = { hasError: false };
+  static getDerivedStateFromError(): BoundaryState { return { hasError: true }; }
+  componentDidCatch() { /* handled gracefully via fallback UI */ }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          dir="rtl"
+          role="alert"
+          aria-live="assertive"
+          className="game-shell min-h-[100dvh] flex flex-col items-center justify-center p-6 text-center bg-[#120d08] text-amber-50"
+        >
+          <div className="max-w-sm rounded-3xl border border-amber-500/40 bg-[#1e140b]/95 p-6 shadow-2xl space-y-3">
+            <Crown className="w-8 h-8 text-amber-300 mx-auto" />
+            <h2 className="text-base font-extrabold text-amber-100">خطای غیرمنتظره در نمایش بازی</h2>
+            <p className="text-xs leading-6 text-stone-300">
+              وضعیت قلمرو در حافظه محلی حفظ شده است. می‌توانید صفحه را بازآوری کرده یا به صفحه آغازین برگردید.
+            </p>
+            <div className="pt-2 flex items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 px-4 py-2 text-xs font-bold text-[#1b1106] cursor-pointer transition"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>بازآوری صفحه</span>
+              </button>
+              {this.props.onReset && (
+                <button
+                  type="button"
+                  onClick={() => { this.setState({ hasError: false }); this.props.onReset?.(); }}
+                  className="rounded-xl border border-white/15 bg-white/8 hover:bg-white/15 px-3.5 py-2 text-xs text-stone-200 cursor-pointer transition"
+                >
+                  صفحه اصلی
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 const CRUSADER_META = GAMES[0];
 const CrusaderLazy = React.lazy(CRUSADER_META.load);
@@ -30,21 +77,22 @@ export function App() {
   }, []);
 
   if (inGame) {
+    const exitToLobby = () => {
+      window.location.hash = '';
+      setInGame(false);
+    };
     return (
-      <Suspense
-        fallback={
-          <div dir="rtl" className="game-shell flex items-center justify-center bg-[#120d08] text-amber-200 text-sm">
-            در حال بارگذاری لالاموز کروسیدر...
-          </div>
-        }
-      >
-        <CrusaderLazy
-          onExit={() => {
-            window.location.hash = '';
-            setInGame(false);
-          }}
-        />
-      </Suspense>
+      <GameErrorBoundary onReset={exitToLobby}>
+        <Suspense
+          fallback={
+            <div dir="rtl" className="game-shell flex items-center justify-center bg-[#120d08] text-amber-200 text-sm">
+              در حال بارگذاری لالاموز کروسیدر...
+            </div>
+          }
+        >
+          <CrusaderLazy onExit={exitToLobby} />
+        </Suspense>
+      </GameErrorBoundary>
     );
   }
 

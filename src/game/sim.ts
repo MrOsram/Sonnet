@@ -674,13 +674,17 @@ export class Sim {
       }
       return;
     }
-    if (b.hp < b.maxHp * 0.38) b.burn = 1;
-    else if (b.burn > 1) {
-      // active arson burn tick
+    if (b.burn > 1) {
+      // Active arson burn tick continues even after crossing below the 38% damage-smoke threshold
       b.burn = Math.max(0, b.burn - dt);
       b.hp -= dt * 3.5;
       if (b.hp <= 0) { this.destroyBuilding(b, -1); return; }
-    } else b.burn = 0;
+      if (b.burn <= 1 && b.hp < b.maxHp * 0.38) b.burn = 1;
+    } else if (b.hp < b.maxHp * 0.38) {
+      b.burn = 1;
+    } else {
+      b.burn = 0;
+    }
 
     // Killing pit spikes
     if (def.kind === 'trap') {
@@ -1377,17 +1381,33 @@ export class Sim {
     this.droughtT = Math.max(0, this.droughtT - 1);
     this.eventT -= 1; if (this.eventT <= 0) { this.eventT = 155 + Math.random() * 115; this.randomEvent(); }
     for (const k of Object.keys(this.priceMult)) this.priceMult[k] += (1 - this.priceMult[k]) * 0.02;
-    // Eternal living oasis: sprout a fresh palm/olive sapling when woodcutters thin out trees
-    if (this.teams.length === 1 && Math.random() < 0.14 && this.map.trees.length < 110 && this.map.oases.length > 0) {
-      const o = this.map.oases[Math.floor(Math.random() * this.map.oases.length)];
-      const a = Math.random() * Math.PI * 2, d = o.r * (1.5 + Math.random() * 2.2);
-      const tx = Math.floor(o.x + Math.cos(a) * d), tz = Math.floor(o.z + Math.sin(a) * d);
-      if (this.map.inb(tx, tz) && !this.occ[this.map.idx(tx, tz)]) {
-        const tt = this.map.t[this.map.idx(tx, tz)];
-        if (tt === T.Grass || tt === T.Fertile || tt === T.Scrub) {
-          this.map.trees.push({ x: tx + 0.5, z: tz + 0.5, k: Math.random() < 0.6 ? 1 : 2, wood: 42 });
-          this.treeAt[tz * this.N + tx] = this.map.trees.length;
-          this.tV++;
+    // Eternal living oasis: sprout a fresh palm/olive sapling when living trees thin out
+    // (counts only living trees, reuses dead slots to keep treeAt indices valid, and avoids stacking or roads!)
+    if (this.teams.length === 1 && Math.random() < 0.14 && this.map.oases.length > 0) {
+      let aliveTrees = 0;
+      let freeSlot = -1;
+      for (let ti = 0; ti < this.map.trees.length; ti++) {
+        if (this.map.trees[ti].wood > 0) aliveTrees++;
+        else if (freeSlot < 0) freeSlot = ti;
+      }
+      if (aliveTrees < 110) {
+        const o = this.map.oases[Math.floor(Math.random() * this.map.oases.length)];
+        const a = Math.random() * Math.PI * 2, d = o.r * (1.5 + Math.random() * 2.2);
+        const tx = Math.floor(o.x + Math.cos(a) * d), tz = Math.floor(o.z + Math.sin(a) * d);
+        if (this.map.inb(tx, tz)) {
+          const idx = tz * this.N + tx;
+          const tt = this.map.t[idx];
+          if (!this.occ[idx] && !this.treeAt[idx] && this.map.road[idx] < 60 && (tt === T.Grass || tt === T.Fertile || tt === T.Scrub)) {
+            const sapling = { x: tx + 0.5, z: tz + 0.5, k: Math.random() < 0.6 ? 1 : 2, wood: 42 };
+            if (freeSlot >= 0) {
+              this.map.trees[freeSlot] = sapling;
+              this.treeAt[idx] = freeSlot + 1;
+            } else {
+              this.map.trees.push(sapling);
+              this.treeAt[idx] = this.map.trees.length;
+            }
+            this.tV++;
+          }
         }
       }
     }
@@ -1413,7 +1433,8 @@ export class Sim {
       this.droughtT = 80;
       this.say('موج گرما و خشکسالی! بازده چاه‌ها ۸۰ ثانیه کاهش یافت.', 'warn');
     } else if (r < 0.72) {
-      const ks = Object.keys(this.priceMult).filter((k) => k !== 'gold');
+      const ks = Object.keys(this.priceMult).filter((k) => k !== 'gold' && k in RES_INFO);
+      if (!ks.length) return;
       const k = ks[Math.floor(Math.random() * ks.length)], f = Math.random() < 0.5 ? 0.58 : 1.62;
       this.priceMult[k] = f;
       this.say(`نوسان بازار: قیمت ${RES_INFO[k as Res].name} ${f > 1 ? 'افزایش یافت' : 'ارزان شد'}.`, 'info');
@@ -1477,6 +1498,10 @@ export class Sim {
           let cycles = (stepLen * staff * pe) / d.recipe.time;
           if (d.recipe.inp) for (const k in d.recipe.inp) cycles = Math.min(cycles, t.res[k as Res] / ((d.recipe.inp as Record<string, number>)[k]));
           if (d.recipe.site === 'trees' && !this.map.trees.some((tr) => tr.wood > 0 && Math.hypot(tr.x - b.x, tr.z - b.z) < 12.5)) continue;
+          if ((d.recipe.site === 'rock' || d.recipe.site === 'iron')) {
+            const c = this.center(b);
+            if (this.findDeposit(c.x, c.z, d.recipe.site === 'rock' ? T.Rock : T.Iron, 5.5 + this.dims(d, b.turn)[0] / 2) < 0) continue;
+          }
           if (cycles <= 0) continue;
           if (d.recipe.inp) for (const k in d.recipe.inp) t.res[k as Res] -= ((d.recipe.inp as Record<string, number>)[k]) * cycles;
           for (const k in d.recipe.out) t.res[k as Res] += ((d.recipe.out as Record<string, number>)[k]) * cycles * (d.recipe.yield ? Math.max(0.4, b.fert) : 1);
@@ -1518,7 +1543,8 @@ export class Sim {
     s.map = m; s.N = mo.size; s.initGrids(); s.lock = fromB64(mo.lock, Uint8Array);
     s.time = o.time; s.tod = o.tod; s.nextId = o.nextId; s.speed = o.speed || 1;
     s.playedSeconds = o.played || 0; s.state = o.state || 'playing';
-    s.teams = o.teams; s.priceMult = o.priceMult || {}; s.eventT = o.eventT ?? 120;
+    s.teams = o.teams; s.priceMult = o.priceMult && typeof o.priceMult === 'object' ? { ...o.priceMult } : {}; s.eventT = o.eventT ?? 120;
+    for (const k of Object.keys(RES_INFO)) if (!Number.isFinite(s.priceMult[k])) s.priceMult[k] = 1;
     s.log = o.log || []; s.savedAt = o.savedAt || 0;
     for (const t of s.teams) {
       t.res.hops = t.res.hops ?? 0; t.res.ale = t.res.ale ?? 0;

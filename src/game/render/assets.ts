@@ -237,6 +237,44 @@ export class AssetLib {
     }
     return e;
   }
+
+  /** Free all GPU geometries, materials & textures owned by this library on scene teardown. */
+  dispose() {
+    const texSet = new Set<THREE.Texture>();
+    const collectTex = (m: THREE.Material) => {
+      const std = m as THREE.MeshStandardMaterial;
+      if (std.map) texSet.add(std.map);
+      if (std.normalMap) texSet.add(std.normalMap);
+      if (std.roughnessMap) texSet.add(std.roughnessMap);
+      if (std.metalnessMap) texSet.add(std.metalnessMap);
+      if (std.alphaMap) texSet.add(std.alphaMap);
+    };
+    const matSet = new Set<THREE.Material>();
+    for (const m of this.materials.values()) {
+      if (m && m !== FALLBACK_MAT) matSet.add(m);
+    }
+    for (const e of this.models.values()) {
+      e.geo?.dispose();
+      e.lod1?.dispose();
+      for (const m of e.mats) if (m && m !== FALLBACK_MAT) matSet.add(m);
+    }
+    for (const m of matSet) {
+      collectTex(m);
+      m.dispose();
+    }
+    for (const g of this.unitGeo.values()) g.dispose();
+    this.horse?.dispose();
+    this.warhorse?.dispose();
+    for (const t of this.terrainTex) if (t) texSet.add(t);
+    for (const t of Object.values(this.terrainNrm)) if (t) texSet.add(t);
+    if (this.waterCol) texSet.add(this.waterCol);
+    if (this.waterNrm) texSet.add(this.waterNrm);
+    for (const t of texSet) t.dispose();
+    this.models.clear();
+    this.materials.clear();
+    this.unitGeo.clear();
+    this.terrainTex.length = 0;
+  }
 }
 
 const FALLBACK_MAT = new THREE.MeshStandardMaterial({ color: 0xc2a06f, roughness: 0.9 });
@@ -312,8 +350,9 @@ function buildModelEntry(
         tmp.setIndex(new THREE.BufferAttribute(idx, 1));
         tmp.computeTangents();
         const ta = tmp.getAttribute('tangent') as THREE.BufferAttribute | undefined;
-        if (ta) tan = ta.array as Float32Array;
+        if (ta) tan = new Float32Array(ta.array as Float32Array);
         else allHaveTan = false;
+        tmp.dispose();
       } catch {
         allHaveTan = false;
       }

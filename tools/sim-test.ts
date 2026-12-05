@@ -418,4 +418,51 @@ console.log(`✓ siege & keep destruction OK (${Object.keys(BUILDINGS).length} b
     assert(walls >= 20, `9e seed ${seed} should build >=20 fortress segments reliably (got ${walls})`);
   }
   console.log(`✓ Suite 9: Deposit guard, PathFinder wrap/corner, King/parade anchors, sanitize/privacy & 3-seed fortress OK (${seedWalls.join(', ')})`);
+
+  // 10. Round-2 regressions: arson fire continues below 38% HP, legacy empty priceMult backfill,
+  //     eternal oasis sapling slot reuse (no stacking / no roads), and solo auto-repair!
+  const r2 = Sim.create({ seed: 4040, size: 76, enemies: 0, diff: 1 });
+  const hovel = [...r2.B.values()].find((b) => b.team === 0 && b.type === 'hovel')!;
+  hovel.hp = hovel.maxHp * 0.30; // already below 38% damage smoke threshold
+  hovel.burn = 8; // active arson!
+  const hpBeforeBurn = hovel.hp;
+  r2.step(0.1);
+  assert(hovel.hp < hpBeforeBurn && hovel.burn > 7, `10a arson burn must continue below 38% HP (hp=${hovel.hp}, burn=${hovel.burn})`);
+
+  // (10b) Legacy save missing priceMult must backfill all RES_INFO keys without throwing in randomEvent()
+  const rawSave = r2.toJSON();
+  rawSave.priceMult = {};
+  const loadedR2 = Sim.fromJSON(rawSave);
+  for (const k of RES) assert(loadedR2.priceMult[k] === 1, `10b missing priceMult key "${k}"`);
+  for (let i = 0; i < 40; i++) loadedR2.randomEvent();
+
+  // (10c) Sapling regrowth ignores dead tree count, reuses dead slots, never stacks or blocks roads
+  const rTree = Sim.create({ seed: 4041, size: 76, enemies: 0, diff: 1 });
+  for (const tr of rTree.map.trees) tr.wood = 0;
+  rTree.treeAt.fill(0);
+  // Pad dead tree slots past old 110 cap
+  while (rTree.map.trees.length < 125) rTree.map.trees.push({ x: 1, z: 1, k: 1, wood: 0 });
+  const lenBefore = rTree.map.trees.length;
+  for (let i = 0; i < 240; i++) rTree.economyTick();
+  const regrown = rTree.map.trees.filter((t) => t.wood > 0);
+  assert(regrown.length > 0, '10c oasis must regrow trees even when >110 dead slots exist');
+  assert(rTree.map.trees.length === lenBefore, '10c sapling regrowth should reuse dead slots');
+  const seenTiles = new Set<number>();
+  for (const tr of regrown) {
+    const ti = Math.floor(tr.z) * rTree.N + Math.floor(tr.x);
+    assert(!seenTiles.has(ti), '10c must never stack two living trees on the same tile');
+    assert(rTree.map.road[ti] < 60, '10c must never sprout a tree directly on a caravan road');
+    seenTiles.add(ti);
+  }
+
+  // (10d) Autonomous solo city heals fire-damaged buildings automatically
+  const rRep = Sim.create({ seed: 4042, size: 76, enemies: 0, diff: 1 });
+  rRep.hooks.push(autoKingdomHook);
+  const dmgHovel = [...rRep.B.values()].find((b) => b.team === 0 && b.type === 'hovel')!;
+  dmgHovel.hp = dmgHovel.maxHp * 0.55;
+  rRep.teams[0].res.wood = 200; rRep.teams[0].res.stone = 200;
+  for (let i = 0; i < 40; i++) rRep.step(0.1);
+  assert(dmgHovel.hp === dmgHovel.maxHp, `10d solo auto-repair should restore damaged hovel (hp=${dmgHovel.hp}/${dmgHovel.maxHp})`);
+
+  console.log(`✓ Suite 10: Arson <38% HP, priceMult backfill, oasis sapling reuse (${regrown.length} trees) & solo auto-repair ALL OK`);
 })().catch((e) => { console.error(e); process.exit(1); });
