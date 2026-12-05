@@ -95,8 +95,11 @@ function think(sim: Sim, t: Team, a: AiState) {
   else if (t.popularity > 72 && R.gold < 140 && t.tax < 3) t.tax++;
   t.ration = st.foodTotal > Math.max(45, st.peasants * 1.4) ? 2 : 1;
 
-  // Defend interrupt (FSM)
+  // Defend interrupt (FSM) — focus the NEAREST threat, not a random first find
   const threats = sim.findUnits(kc.x, kc.z, 18, (u) => sim.hostile(t.id, u.team) && UNITS[u.type].role !== 'civil');
+  if (threats.length > 1) {
+    threats.sort((p, q) => ((p.x - kc.x) ** 2 + (p.z - kc.z) ** 2) - ((q.x - kc.x) ** 2 + (q.z - kc.z) ** 2));
+  }
   const army = [...sim.U.values()].filter((u) => u.team === t.id && u.mode !== 'dead' && UNITS[u.type].role !== 'civil');
   if (threats.length && a.mode !== 'defend') a.mode = 'defend';
   if (a.mode === 'defend') {
@@ -134,18 +137,22 @@ function think(sim: Sim, t: Team, a: AiState) {
   // Balanced economy (utility scoring — capped hovel growth prevents starvation!)
   const sites = [...sim.B.values()].filter((b) => b.team === t.id && b.prog < 1).length;
   const n = (ty: string) => count(sim, t.id, ty), mins = time / 60;
+  const foodCritical = st.foodTotal < Math.max(22, st.peasants * 0.6);
+  // Emergency relief: buy bread with the treasury before peasants starve (needs a market)
+  if (st.foodTotal < 14 && R.gold > 90 && count(sim, t.id, 'market') > 0) sim.trade(t.id, 'bread', 15, true);
   if (sites < 3 || st.idle > 6) {
     const maxHovels = Math.min(10, 2 + n('farm') * 2 + n('hunter') + n('orchard') + n('dairy'));
     const needJobs = st.jobsOpen > 1 || st.idle < 4;
     const tooFewHomes = st.peasants + 4 >= st.housing && n('hovel') < maxHovels && needJobs;
     const foodShort = st.foodTotal < Math.max(38, st.peasants * 1.1) || (n('farm') + n('hunter') < 2);
+    const waterPanic = t.thirst || R.water < 40;
     const cands: { type: string; s: number }[] = [
       { type: 'hovel', s: st.foodTotal > st.peasants * 1.15 + 24 && tooFewHomes ? 8.5 : 0 },
       { type: 'woodcutter', s: (1 + (P.econ > 0.6 ? 1 : 0) + (mins > 8 ? 1 : 0) - n('woodcutter')) * 7 + (R.wood < 75 ? 4 : 0) },
       { type: 'quarry', s: (1 + (P.def > 0.55 ? 1 : 0) - n('quarry')) * 6 + (R.stone < 60 ? 3 : 0) },
-      { type: 'farm', s: (Math.min(4, 1 + Math.floor(mins * P.econ / 4.2)) - n('farm')) * (foodShort ? 10 : 5) },
-      { type: 'hunter', s: (Math.min(3, 1 + (n('farm') < 2 ? 1 : 0)) - n('hunter')) * (foodShort ? 8 : 3.5) },
-      { type: 'well', s: (1 - n('well')) * 6 },
+      { type: 'farm', s: (Math.min(4, 1 + Math.floor(mins * P.econ / 4.2)) - n('farm')) * (foodCritical ? 14 : foodShort ? 10 : 5) },
+      { type: 'hunter', s: (Math.min(3, 1 + (n('farm') < 2 ? 1 : 0)) - n('hunter')) * (foodCritical ? 11 : foodShort ? 8 : 3.5) },
+      { type: 'well', s: Math.max((1 - n('well')) * 6, waterPanic ? 10 : 0) },
       { type: 'mill', s: n('farm') > 0 ? (1 - n('mill')) * 5.5 : 0 },
       { type: 'bakery', s: n('mill') > 0 ? (Math.min(2, n('farm')) - n('bakery')) * 5 : 0 },
       { type: 'orchard', s: (P.econ > 0.5 ? 1 - n('orchard') : 0) * 3.5 },
@@ -206,10 +213,17 @@ function think(sim: Sim, t: Team, a: AiState) {
         return true;
       });
       if (!opts.length) continue;
+      // Smarter composition: never let the army become a melee blob — keep ≥30% ranged if the barracks can train some
+      const rangedHave = army.filter((u) => UNITS[u.type].role === 'ranged').length;
+      let pool = opts;
+      if (army.length >= 5 && rangedHave < army.length * 0.3) {
+        const rangedOpts = opts.filter((u) => u.role === 'ranged');
+        if (rangedOpts.length) pool = rangedOpts;
+      }
       const cnt: Record<string, number> = {};
       for (const u of army) cnt[u.type] = (cnt[u.type] || 0) + 1;
       let bestId = '', bs = -1;
-      for (const u of opts) {
+      for (const u of pool) {
         const have = cnt[u.id] || 0;
         let w = u.role === 'melee' ? 1.0 : u.role === 'ranged' ? 0.85 : u.role === 'cav' ? 0.55 * P.aggr + 0.2
           : u.id === 'ram' ? 0.55 : u.id === 'catapult' ? 0.45 : u.id === 'ladderman' ? 0.35 : u.id === 'ballista' ? 0.15 : 0.1;
@@ -272,9 +286,9 @@ function armyLogic(sim: Sim, t: Team, a: AiState, army: Unit[], kc: { x: number;
     if (!tgt || !tgt.alive || t.rel[a.target] !== 'war') {
       a.mode = 'build'; sim.orderMove(fighters.map((u) => u.id), kc.x + 3, kc.z + 3, 'move'); return;
     }
-    if (fighters.length < a.launched * 0.3) {
+    if (fighters.length < a.launched * 0.35) {
       a.mode = 'build'; sim.orderMove(fighters.map((u) => u.id), kc.x + 3, kc.z + 3, 'retreat');
-      sim.say(`${t.name} نیروهایش را عقب کشید.`, 'info');
+      sim.say(`${t.name} نیروهایش را عقب کشید تا بازسازی کند.`, 'info');
       return;
     }
     const tk = sim.keepOf(a.target), gc = centroid(fighters);
@@ -300,13 +314,16 @@ function armyLogic(sim: Sim, t: Team, a: AiState, army: Unit[], kc: { x: number;
     const ks = sim.keepOf(o.id); if (!ks) continue;
     const c = sim.center(ks), dist = Math.hypot(c.x - kc.x, c.z - kc.z);
     const ratio = myS / Math.max(5, strengthOf(sim, o.id));
-    const s = ratio * 2 - dist / 40 + (o.human ? 0.5 * P.aggr : 0);
+    // Rational lord targets beatable targets: win chance dominates, distance secondary, no "always attack the human" bias
+    const s = ratio * 2.2 - dist / 45 + (o.human ? 0.15 * P.aggr : 0);
     if (s > bs) { bs = s; best = o; }
   }
   if (!best) return;
   const ratio = myS / Math.max(5, strengthOf(sim, best.id));
-  const go = (mine >= need && time > minTime && ratio > 0.55)
-    || (t.personality === 'opportunist' && mine >= need * 0.6 && ratio > 1.75 && time > minTime * 0.7);
+  // Engagement discipline: only commit to war at parity or better (difficulty-scaled), never suicide at half strength
+  const attackRatio = sim.diff === 0 ? 1.15 : sim.diff === 2 ? 0.75 : 0.9;
+  const go = (mine >= need && time > minTime && ratio > attackRatio)
+    || (t.personality === 'opportunist' && mine >= need * 0.6 && ratio > 1.55 && time > minTime * 0.7);
   if (go) {
     a.mode = 'attack'; a.target = best.id; a.launched = fighters.length; a.launchT = time;
     const tk = sim.keepOf(best.id)!, c = sim.center(tk);

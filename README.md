@@ -26,9 +26,15 @@ npm run dev      # سرور توسعه
 npm run build    # خروجی استاتیک در dist/ (~4.0 MB کل سایت!)
 ```
 
-تست شبیه‌سازی headless (۷ مجموعه تست شامل v5):
+تست شبیه‌سازی headless (۱۲ مجموعه تست):
 ```bash
 npx esbuild tools/sim-test.ts --bundle --platform=node --outfile=/tmp/simtest.cjs && node /tmp/simtest.cjs
+```
+
+ممیزی اقتصاد توکن پادشاه هوش مصنوعی (کاهش مصرف + معماری Local-First، مناسب ۱۰۰۰ کاربر روی VPS کم‌رم):
+```bash
+npx esbuild tools/token-audit.ts --bundle --platform=node --outfile=/tmp/ta.cjs && node /tmp/ta.cjs
+cat docs/LLM_OPTIMIZATION.md
 ```
 
 بازسازی فشرده‌سازی بی‌افت دارایی‌ها:

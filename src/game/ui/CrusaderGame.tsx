@@ -477,7 +477,10 @@ const CrusaderGame: React.FC<Props> = ({ onExit }) => {
                     />
                   </label>
                   <p className="text-[10px] text-stone-400 leading-relaxed">
-                    در صورت خاموش بودن یا نبود اینترنت، شورای داخلی به‌صورت آفلاین پاسخ می‌دهد.
+                    در صورت خاموش بودن یا نبود اینترنت، شورای داخلی به‌صورت آفلاین پاسخ می‌دهد. پاسخ‌های روزمره (سلام، وضعیت، مشورت) بدون مصرف توکن و آنی اجرا می‌شوند.
+                  </p>
+                  <p className="text-[9.5px] text-emerald-200/60 leading-relaxed border-t border-white/5 pt-1.5" title="مصرف تخمینی توکن از ابتدای بازی">
+                    {ui.brainTokenReport}
                   </p>
                   <button
                     type="button"
